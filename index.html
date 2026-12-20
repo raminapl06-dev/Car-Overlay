@@ -41,10 +41,10 @@ ol li{margin:4px 0}
 .hud .r{display:flex;gap:8px;align-items:center}
 .pill{background:rgba(7,16,31,.72);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);border-radius:999px;padding:6px 12px;font-size:14px;font-weight:600}
 .pill b{color:var(--car)}
-#snap{pointer-events:auto;width:52px;height:52px;min-height:52px;padding:0;border-radius:50%;background:rgba(7,16,31,.8);border:2px solid #fff}
+#snap{pointer-events:auto;touch-action:none;-webkit-touch-callout:none;width:52px;height:52px;min-height:52px;padding:0;border-radius:50%;background:rgba(7,16,31,.8);border:2px solid #fff}
 #snap svg{width:26px;height:26px}
 .bar{position:absolute;left:0;right:0;bottom:0;padding:10px 12px calc(env(safe-area-inset-bottom) + 12px);display:flex;gap:8px;justify-content:center;flex-wrap:wrap;background:linear-gradient(transparent,rgba(0,0,0,.7))}
-.bar button{background:rgba(22,35,61,.9);flex:1;max-width:140px;font-size:15px;padding:8px 10px}
+.bar button{background:rgba(22,35,61,.9);flex:1;max-width:140px;font-size:15px;padding:8px 6px;white-space:nowrap}
 #ebar,#lbar{display:none}
 #lbar button[data-c=car]{border-color:var(--car)}#lbar button[data-c=truck]{border-color:var(--truck)}#lbar button[data-c=bus]{border-color:var(--bus)}#lbar button[data-c=del]{border-color:var(--bad);color:#ffc4c0}
 #lbar button.on{background:#fff;color:#111}
@@ -56,6 +56,8 @@ ol li{margin:4px 0}
 #err{position:absolute;left:12px;right:12px;top:calc(env(safe-area-inset-top) + 120px);margin:0;display:none;font-size:13px;background:rgba(80,10,30,.85);color:#ffd0dc;border-radius:10px;padding:6px 10px;pointer-events:none}
 #toast{position:absolute;left:50%;transform:translateX(-50%);bottom:calc(env(safe-area-inset-bottom) + 136px);background:#111c33;border:1px solid #2a3b5f;border-radius:14px;padding:8px 8px 8px 14px;display:none;align-items:center;gap:10px;font-size:15px;max-width:92vw}
 #toast button{min-height:40px;padding:6px 12px;font-size:14px}
+#holdc{position:absolute;left:50%;top:40%;transform:translate(-50%,-50%);display:none;place-items:center;width:130px;height:130px;border-radius:50%;background:rgba(7,16,31,.8);border:3px solid #fff;pointer-events:none;text-align:center;line-height:1.1}
+#holdc b{font-size:52px}#holdc span{font-size:13px;color:#c9d5ee;display:block}
 #hint{position:absolute;left:12px;right:12px;top:calc(env(safe-area-inset-top) + 70px);text-align:center;font-size:13px;color:#dfe7f8;background:rgba(7,16,31,.72);border-radius:10px;padding:5px 10px;pointer-events:none}
 </style>
 </head>
@@ -79,7 +81,7 @@ ol li{margin:4px 0}
   <p class="note" id="homeStatus">Getting ready…</p>
   <p class="warn">Passenger use only. Never hold or look at this while driving. Distances, boxes and the path are rough guesses, not a safety system.</p>
   <ol>
-   <li>Tap the camera button at the top right to freeze the picture and teach it.</li>
+   <li>Tap the camera button at the top right to freeze the picture and teach it. Or hold it down: it saves a frame every second and shows the count (if you keep holding past 10, it keeps only the newest 10), and when you let go you fix them one by one. Each frame is re-checked with what you taught on the ones before it.</li>
    <li>While frozen: drag on empty space to draw a box, tap a box to make it Car, Truck or Bus or delete it, drag its corners to fit. Drag the blue dots to make the path longer, curve it with the lane, or change its width.</li>
    <li>Tap Save and it learns from that frame: your labels, the cars it missed, and how the path should look in scenes like it.</li>
    <li>It also saves its own confident detections as it goes. Everything stays on this phone. Use Export to keep a copy.</li>
@@ -97,12 +99,13 @@ ol li{margin:4px 0}
  <p id="err"></p>
  <div class="hud"><span class="pill" id="count"><b>0</b> vehicles</span><span class="r"><span class="pill" id="fps">– fps</span>
   <button id="snap" aria-label="Freeze frame to teach"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linejoin="round"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg></button></span></div>
+ <div id="holdc"></div>
  <div id="hint">Tap the camera button to freeze and teach</div>
  <div id="load"><div><div class="spin"></div><div id="loadTxt">Loading the car model…</div><p class="note">First time takes a moment (about 27 MB). After that it's quick.</p></div></div>
  <div id="toast"><span id="toastTxt"></span><button id="undo">Undo</button></div>
  <div class="bar" id="mbar"><button id="back">Back</button><button id="pause">Pause</button><button id="pathBtn">Path on</button></div>
  <div class="bar" id="lbar"><button data-c="car">Car</button><button data-c="truck">Truck</button><button data-c="bus">Bus</button><button data-c="del">Delete</button></div>
- <div class="bar" id="ebar"><button id="cancel">Cancel</button><button id="resetPath">Reset path</button><button id="save">Save</button></div>
+ <div class="bar" id="ebar"><button id="cancel">Cancel</button><button id="skip">Skip</button><button id="resetPath">Reset</button><button id="save">Save</button></div>
 </section>
 
 <script src="vendor/tf.min.js"></script>
@@ -288,34 +291,41 @@ function iou(a, b) {
   const x1 = Math.max(a[0], b[0]), y1 = Math.max(a[1], b[1]), x2 = Math.min(a[0] + a[2], b[0] + b[2]), y2 = Math.min(a[1] + a[3], b[1] + b[3]);
   const i = Math.max(0, x2 - x1) * Math.max(0, y2 - y1); return i / (a[2] * a[3] + b[2] * b[3] - i || 1);
 }
+// Run the detector + your learned labels on one frame (a canvas the size of src). Returns vehicles in screen px.
+async function analyze(canvas, wantEmb) {
+  const raw = await det.detect(canvas, 30, 0.15);
+  const k = cv.width / canvas.width;
+  raw.forEach(d => { d.box = d.bbox.map(v => v * k); });
+  // strong vehicles first, then faint guesses of any kind that your examples might rescue
+  const strong = raw.filter(d => VEH.has(d.class) && d.score >= 0.5);
+  const faint = raw.filter(d => !(VEH.has(d.class) && d.score >= 0.5) && d.score >= 0.15 && d.bbox[2] * d.bbox[3] > 60);
+  const hasMine = mem.ex.some(e => e.u);
+  const c = [...strong, ...(hasMine ? faint : faint.filter(d => VEH.has(d.class)))].slice(0, 7);
+  let fv = null;
+  if (feat && wantEmb) {
+    const vs = await embed(canvas, [...c.map(d => d.box), null]);
+    c.forEach((d, i) => { d.vec = vs[i]; }); fv = vs[c.length];
+  }
+  const out = [];
+  for (const d of c) {
+    let cls = VEH.has(d.class) ? d.class : null;
+    if (d.vec && mem.ex.length) {
+      const r = classify(d.vec);
+      if (r.c === 'neg' && r.sim > 0.8) continue;                               // you said this isn't a vehicle
+      if (r.c && r.c !== 'neg' && r.sim > 0.8) { if (cls !== r.c) d.learned = true; cls = r.c; }
+    }
+    if (!cls) continue;
+    if (d.score < 0.5 && !d.learned && !(d.vec && classify(d.vec).sim > 0.84)) continue;
+    d.cls = cls; out.push(d);
+  }
+  return {out, fv};
+}
 async function detect() {
   busy = true;
   try {
-    const raw = await det.detect(src, 30, 0.15);
-    const k = cv.width / src.width;
-    raw.forEach(d => { d.box = d.bbox.map(v => v * k); });
-    // strong vehicles first, then faint guesses of any kind that your examples might rescue
-    const strong = raw.filter(d => VEH.has(d.class) && d.score >= 0.5);
-    const faint = raw.filter(d => !(VEH.has(d.class) && d.score >= 0.5) && d.score >= 0.15 && d.bbox[2] * d.bbox[3] > 60);
-    const hasMine = mem.ex.some(e => e.u);
-    const c = [...strong, ...(hasMine ? faint : faint.filter(d => VEH.has(d.class)))].slice(0, 7);
     const now = performance.now(), selfDue = now - lastSelf > 1500, frameDue = mem.paths.length && now - lastFrameVec > 400;
-    if (feat && (c.length || frameDue) && (mem.ex.length || wantVec || selfDue || frameDue)) {
-      const vs = await embed(src, [...c.map(d => d.box), null]);
-      c.forEach((d, i) => { d.vec = vs[i]; }); frameVec = vs[c.length]; lastFrameVec = now; wantVec = false;
-    }
-    const out = [];
-    for (const d of c) {
-      let cls = VEH.has(d.class) ? d.class : null;
-      if (d.vec && mem.ex.length) {
-        const r = classify(d.vec);
-        if (r.c === 'neg' && r.sim > 0.8) continue;                               // you said this isn't a vehicle
-        if (r.c && r.c !== 'neg' && r.sim > 0.8) { if (cls !== r.c) d.learned = true; cls = r.c; }
-      }
-      if (!cls) continue;
-      if (d.score < 0.5 && !d.learned && !(d.vec && classify(d.vec).sim > 0.84)) continue;
-      d.cls = cls; out.push(d);
-    }
+    const {out, fv} = await analyze(src, !!feat && (mem.ex.length || wantVec || selfDue || frameDue));
+    if (fv) { frameVec = fv; lastFrameVec = now; wantVec = false; }
     if (selfDue) {
       const top = out.filter(d => d.score > 0.8 && d.vec && !d.learned).sort((a, b) => b.score - a.score)[0];
       if (top && !mem.ex.some(e => cos(e.v, top.vec) > 0.97)) {
@@ -362,9 +372,9 @@ function overlap(p, box) {     // share of the path's width that a box covers, a
   return Math.max(0, Math.min(x + w, px + hw) - Math.max(x, px - hw)) / (2 * hw);
 }
 let blocker = null;
-function blockT(p) {           // where the path stops: your learned gap before the nearest car that counts as in front
+function blockT(p, list = dets) {  // where the path stops: your learned gap before the nearest car that counts as in front
   let end = 1, who = null; const T = thr(), G = gap(), H = cv.height;
-  for (const o of dets) {
+  for (const o of list) {
     if (o.miss) continue;
     const [, y, , h] = o.box, by = y + h;
     if (by <= HY * H || overlap(p, o.box) < T) continue;
@@ -444,23 +454,80 @@ function liveTap(px, py) {
 
 // ---------- freeze & edit ----------
 let ed = null;   // {boxes:[{box,cls,orig,vec}], removed:[], path, sel, drag}
-$('snap').onclick = () => {
-  if (!det || editing) return;
-  if (!feat) { toast('Learning is off, so editing is not available.'); return; }
-  if (mode !== 'image' && !grab()) return;
-  fz.width = cv.width; fz.height = cv.height;
-  const el = mode === 'image' ? image : vid;
-  fctx.drawImage(el, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, fz.width, fz.height);
-  ed = {boxes: dets.filter(o => !o.miss).map(o => ({box: o.target.slice(), cls: o.cls, orig: o.cls, vec: o.vec, was: o.target.slice()})),
-        removed: [], path: {...path}, sel: null, drag: null};
-  if (pathT < 0.999) { const [x, y] = bez(path, pathT), [cx, cy] = bez(path, pathT / 2), [bx] = bez(path, 0);
-    ed.path.ex = x / cv.width; ed.path.ey = y / cv.height; ed.path.cx = (2 * cx - (bx + x) / 2) / cv.width; ed.path.cy = (2 * cy - (cv.height + y) / 2) / cv.height; }
+function cutPath(p, t) {       // the same path, ending at t (so you edit what you saw)
+  if (t >= 0.999) return {...p};
+  const q = {...p}, [x, y] = bez(p, t), [cx, cy] = bez(p, t / 2), [bx] = bez(p, 0);
+  q.ex = x / cv.width; q.ey = y / cv.height; q.cx = (2 * cx - (bx + x) / 2) / cv.width; q.cy = (2 * cy - (cv.height + y) / 2) / cv.height;
+  return q;
+}
+function openEditor(frame, list, p) {
+  fz.width = cv.width; fz.height = cv.height; fctx.drawImage(frame, 0, 0, fz.width, fz.height);
+  ed = {boxes: list.map(o => ({box: (o.target || o.box).slice(), cls: o.cls, orig: o.cls, vec: o.vec, was: (o.target || o.box).slice()})),
+        removed: [], path: p, sel: null, drag: null};
   editing = true; vid.style.visibility = 'hidden'; if (!stream && mode === 'video') vid.pause();
-  $('mbar').style.display = 'none'; $('ebar').style.display = 'flex'; $('snap').style.display = 'none';
-  hint('Drag the top dot to set where the path stops, the middle dot to curve it, the light dot for width, or slide the path sideways. Drag on empty space to draw a box; tap a box to label it.');
-};
+  $('mbar').style.display = 'none'; $('lbar').style.display = 'none'; $('ebar').style.display = 'flex'; $('snap').style.display = 'none';
+  $('skip').style.display = queue.length ? '' : 'none';
+  $('cancel').textContent = queue.length ? 'Stop' : 'Cancel';
+  $('save').textContent = queue.length > 1 && qi + 1 < queue.length ? 'Save, next' : 'Save';
+  $('count').innerHTML = queue.length ? `Frame <b>${qi + 1}</b> of ${queue.length}` : 'Teaching';
+  hint(qi > 0 ? 'Checked again with what you just taught. Fix anything still wrong, then Save.' :
+    'Drag the top dot to set where the path stops, the middle dot to curve it, the light dot for width, or slide the path sideways. Drag on empty space to draw a box; tap a box to label it.');
+}
+function screenFrame() {      // a copy of what's on screen right now
+  if (mode !== 'image' && !grab()) return null;
+  if (mode === 'image') grab();
+  const c = document.createElement('canvas'); c.width = cv.width; c.height = cv.height;
+  c.getContext('2d').drawImage(mode === 'image' ? image : vid, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, c.width, c.height);
+  return c;
+}
+// Hold the camera button: one frame now and one every second (max 10). Let go to teach them one by one.
+let queue = [], qi = 0, holdTimer = null, holding = false, shot = 0;
+const MAXQ = 10;
+function grabOne() {
+  const f = screenFrame(); if (!f) return;
+  queue.push(f); if (queue.length > MAXQ) queue.shift();     // keep only the newest 10
+  shot++;
+  const h = $('holdc'); h.style.display = 'grid';
+  h.innerHTML = `<b>${queue.length}</b><span>${shot > MAXQ ? 'newest 10 kept' : queue.length === 1 ? 'frame' : 'frames'}</span>`;
+  const s = $('snap'); s.style.background = '#fff'; setTimeout(() => s.style.background = '', 120);
+}
+function startHold(e) {
+  e.preventDefault();
+  if (!det || editing || holding) return;
+  if (!feat) { toast('Learning is off, so editing is not available.'); return; }
+  holding = true; queue = []; qi = 0; shot = 0; grabOne();
+  holdTimer = setInterval(grabOne, 1000);
+}
+function stopHold() {
+  if (!holding) return;
+  holding = false; clearInterval(holdTimer); $('holdc').style.display = 'none';
+  if (!queue.length) return;
+  if (queue.length === 1) { queue = []; return editLive(); }   // a quick tap: edit exactly what was on screen
+  showFrame(0);
+}
+function editLive() {
+  const f = screenFrame(); if (!f) return;
+  openEditor(f, dets.filter(o => !o.miss), cutPath(path, pathT));
+}
+const small = document.createElement('canvas');
+function smallOf(frame) { small.width = src.width; small.height = src.height; small.getContext('2d').drawImage(frame, 0, 0, small.width, small.height); return small; }
+async function showFrame(i) {
+  qi = i;
+  if (i >= queue.length) { queue = []; return endEdit(); }
+  toast(i ? `Checking frame ${i + 1} with what it just learned…` : 'Checking frame 1…');
+  try {
+    const {out, fv} = await analyze(smallOf(queue[i]), true);
+    const p = predictPath(fv), t = blockT(p, out);
+    openEditor(queue[i], out, cutPath(p, t));
+    $('toast').style.display = 'none';
+  } catch (e) { report('Frame: ' + (e.message || e)); queue = []; endEdit(); }
+}
+const snap = $('snap');
+snap.addEventListener('pointerdown', startHold);
+for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) snap.addEventListener(ev, stopHold);
+snap.addEventListener('contextmenu', e => e.preventDefault());
 function endEdit() {
-  editing = false; ed = null; vid.style.visibility = '';
+  editing = false; ed = null; vid.style.visibility = ''; lastCount = -1;
   if (!stream && mode === 'video' && !paused) vid.play().catch(() => {});
   if (mode === 'image') image.done = false;
   $('ebar').style.display = 'none'; $('lbar').style.display = 'none'; $('mbar').style.display = 'flex'; $('snap').style.display = '';
@@ -561,7 +628,8 @@ document.querySelectorAll('#lbar button').forEach(btn => btn.onclick = () => {
   if (btn.dataset.c === 'del') { ed.boxes = ed.boxes.filter(x => x !== b); if (b.orig) ed.removed.push(b); select(null); return; }
   b.cls = btn.dataset.c; select(null);
 });
-$('cancel').onclick = endEdit;
+$('cancel').onclick = () => { queue = []; endEdit(); };
+$('skip').onclick = () => showFrame(qi + 1);
 $('resetPath').onclick = () => { if (ed) ed.path = baseShape(); };
 $('save').onclick = async () => {
   if (!ed) return;
@@ -598,7 +666,8 @@ $('save').onclick = async () => {
     }
     cap(); save(); lastUndo = before; lastUndoP = beforeP; lastUndoR = beforeR;
     path = st ? {...path, bx: ed.path.bx, w: ed.path.w} : {...ed.path};
-    endEdit();
+    if (queue.length && qi + 1 < queue.length) { $('save').disabled = false; await showFrame(qi + 1); return; }
+    queue = []; endEdit();
     const nb = n ? `${n} box${n === 1 ? '' : 'es'} (x8 views). ` : '';
     toast(`Learned ${nb}` + (st ? `Path stops ${Math.round(gap() * 100)}% of a car's height before cars covering ${Math.round(thr() * 100)}%+ of it.` : 'Path shape saved.'));
   } catch (e) { report('Save: ' + (e.message || e)); }
