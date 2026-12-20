@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Car overlay</title>
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Car overlay">
+<meta name="theme-color" content="#07101f">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="claude:search" content="A phone camera overlay that spots cars on the road, draws labeled boxes with rough distances and a small blue driving path ahead. Point it at traffic live or load a clip you recorded, and tap any wrong box to teach it; it also learns from its own confident detections. Looks like a dark dashcam heads-up display.">
+<style>
+:root{color-scheme:dark;--bg:#07101f;--ink:#eef3ff;--dim:#93a3c4;--blue:#2f7bff;--car:#ffd23f;--bad:#ff5a4f}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 -apple-system,system-ui,"Segoe UI",Roboto,sans-serif;overflow:hidden;-webkit-user-select:none;user-select:none}
+button,.btn{font:inherit;font-weight:600;color:var(--ink);background:#16233d;border:1px solid #2a3b5f;border-radius:14px;min-height:48px;padding:10px 16px;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:8px;text-align:center}
+button:focus-visible,.btn:focus-within{outline:3px solid var(--blue);outline-offset:2px}
+.primary{background:var(--blue);border-color:var(--blue);color:#fff}
+#home{position:fixed;inset:0;overflow-y:auto;padding:calc(env(safe-area-inset-top) + 20px) 18px calc(env(safe-area-inset-bottom) + 24px);background:radial-gradient(120% 70% at 50% 100%,#123a8a 0%,#07101f 60%)}
+#home .wrap{max-width:520px;margin:0 auto;display:grid;gap:14px}
+h1{font-size:44px;line-height:1.05;margin:8px 0 0;letter-spacing:-.02em}
+.lede{color:var(--dim);margin:0}
+.hero{position:relative;height:200px;border-radius:20px;overflow:hidden;background:linear-gradient(#0c1730,#1a2a4a 55%,#2a3346 56%,#1b2232)}
+.hero svg{position:absolute;inset:0;width:100%;height:100%}
+.btn input{position:absolute;width:1px;height:1px;opacity:0}
+.btn{position:relative}
+.note{font-size:14px;color:var(--dim);margin:0}
+ol{margin:0;padding-left:20px;color:#c9d5ee;font-size:15px}
+ol li{margin:4px 0}
+.warn{font-size:14px;background:#2a1c10;border:1px solid #5a3a14;color:#ffd9a8;border-radius:12px;padding:10px 12px}
+#msg{display:none;font-size:14px;background:#2a1220;border:1px solid #6a2440;color:#ffc4d6;border-radius:12px;padding:10px 12px}
+#view{position:fixed;inset:0;display:none;background:#000}
+#cv{position:absolute;inset:0;width:100%;height:100%;touch-action:manipulation}
+#vid{position:absolute;left:0;top:0;width:2px;height:2px;opacity:.01;pointer-events:none}
+.hud{position:absolute;left:0;right:0;top:0;padding:calc(env(safe-area-inset-top) + 10px) 12px 10px;display:flex;justify-content:space-between;gap:8px;pointer-events:none}
+.pill{background:rgba(7,16,31,.72);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);border-radius:999px;padding:6px 12px;font-size:14px;font-weight:600}
+.pill b{color:var(--car)}
+.bar{position:absolute;left:0;right:0;bottom:0;padding:10px 12px calc(env(safe-area-inset-bottom) + 12px);display:flex;gap:8px;justify-content:center;background:linear-gradient(transparent,rgba(0,0,0,.6))}
+.bar button{background:rgba(22,35,61,.85);flex:1;max-width:140px;font-size:15px;padding:8px 10px}
+#load{position:absolute;inset:0;display:none;place-items:center;background:rgba(7,16,31,.85);text-align:center;padding:24px}
+.spin{width:44px;height:44px;border-radius:50%;border:4px solid #2a3b5f;border-top-color:var(--blue);margin:0 auto 14px;animation:r 1s linear infinite}
+@keyframes r{to{transform:rotate(1turn)}}
+@media (prefers-reduced-motion:reduce){.spin{animation:none}}
+#err{position:absolute;left:12px;right:12px;top:calc(env(safe-area-inset-top) + 92px);margin:0;display:none;font-size:13px;background:rgba(80,10,30,.85);color:#ffd0dc;border-radius:10px;padding:6px 10px;pointer-events:none}
+#toast{position:absolute;left:50%;transform:translateX(-50%);bottom:calc(env(safe-area-inset-bottom) + 84px);background:#111c33;border:1px solid #2a3b5f;border-radius:14px;padding:8px 8px 8px 14px;display:none;align-items:center;gap:10px;font-size:15px;max-width:92vw}
+#toast button{min-height:40px;padding:6px 12px;font-size:14px}
+#hint{position:absolute;left:50%;top:calc(env(safe-area-inset-top) + 56px);transform:translateX(-50%);font-size:13px;color:#c9d5ee;background:rgba(7,16,31,.6);border-radius:10px;padding:4px 10px;pointer-events:none;white-space:nowrap}
+</style>
+</head>
+<body>
+<section id="home">
+ <div class="wrap">
+  <h1>Car overlay</h1>
+  <p class="lede">Spots cars through your phone camera, boxes them with a rough distance, and draws a small blue path ahead that stops at the car in front. It learns as you use it.</p>
+  <div class="hero" aria-hidden="true"><svg viewBox="0 0 400 200" preserveAspectRatio="none">
+   <polygon points="150,200 250,200 212,128 188,128" fill="#2f7bff" fill-opacity=".45" stroke="#6aa3ff" stroke-width="2"/>
+   <rect x="160" y="88" width="80" height="44" rx="6" fill="#3a4660"/><rect x="170" y="96" width="60" height="16" rx="3" fill="#0c1730"/>
+   <rect x="156" y="84" width="88" height="52" rx="6" fill="none" stroke="#ffd23f" stroke-width="3"/>
+   <rect x="156" y="64" width="96" height="20" rx="10" fill="#ffd23f"/><text x="164" y="78" font-size="12" font-weight="700" fill="#111">Car 94% · 12 m</text>
+   <rect x="300" y="96" width="56" height="30" rx="5" fill="#4a3a3a"/><rect x="296" y="92" width="64" height="38" rx="5" fill="none" stroke="#ffd23f" stroke-width="3"/>
+   <rect x="40" y="100" width="44" height="24" rx="5" fill="#334"/><rect x="36" y="96" width="52" height="32" rx="5" fill="none" stroke="#ffd23f" stroke-width="3" stroke-dasharray="6 4"/>
+  </svg></div>
+  <button id="live" class="primary">Start live camera</button>
+  <label class="btn" id="recL">Record a clip<input id="rec" type="file" accept="video/*" capture="environment"></label>
+  <label class="btn">Open a video or photo<input id="pick" type="file" accept="video/*,image/*"></label>
+  <p id="msg"></p>
+  <p class="note" id="homeStatus">Getting ready…</p>
+  <p class="warn">Passenger use only. Never hold or look at this while driving. Distances and boxes are rough guesses, not a safety system.</p>
+  <ol>
+   <li>Live camera runs detection on every frame. If your browser blocks the camera here, record a short clip instead and it plays back with the overlay.</li>
+   <li>Tap a box that isn't a car and it learns to skip things like that.</li>
+   <li>It also saves its own confident detections, so it gets better at spotting faint or far-off cars over time.</li>
+   <li>What it learns stays on this phone.</li>
+   <li>To use it like an app, tap Share in Safari, then Add to Home Screen. Once it has loaded once, the model works offline.</li>
+  </ol>
+  <p class="note" id="stats"></p>
+  <button id="reset">Forget everything it learned</button>
+ </div>
+</section>
+
+<section id="view">
+ <canvas id="cv"></canvas>
+ <video id="vid" playsinline webkit-playsinline muted loop preload="auto"></video>
+ <p id="err"></p>
+ <div class="hud"><span class="pill" id="count"><b>0</b> cars</span><span class="pill" id="fps">– fps</span></div>
+ <div id="hint">Tap a wrong box to teach it</div>
+ <div id="load"><div><div class="spin"></div><div id="loadTxt">Loading the car model…</div><p class="note">First time takes a moment (about 27 MB). After that it's quick.</p></div></div>
+ <div id="toast"><span id="toastTxt"></span><button id="undo">Undo</button></div>
+ <div class="bar"><button id="back">Back</button><button id="pause">Pause</button><button id="pathBtn">Path on</button></div>
+</section>
+
+<script src="vendor/tf.min.js"></script>
+<script src="vendor/coco-ssd.min.js"></script>
+<script>
+{
+const $ = i => document.getElementById(i);
+const cv = $('cv'), ctx = cv.getContext('2d'), vid = $('vid');
+const src = document.createElement('canvas'), sctx = src.getContext('2d', {willReadFrequently: true});
+const VEH = {car: 'Car', truck: 'Truck', bus: 'Bus'};
+const KEY = 'caroverlay.v1';
+let det = null, feat = null, stream = null, image = null, mode = null;
+let running = false, paused = false, busy = false, showPath = true;
+let dets = [], lastT = 0, fpsS = 0, pathEnd = null, lastSelf = 0, lastUndo = null;
+let crop = {sx: 0, sy: 0, sw: 1, sh: 1, scale: 1};
+
+// ---- memory of what it learned (8-bit vectors in localStorage) ----
+let mem = {pos: [], neg: []};
+function load() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(KEY) || 'null');
+    if (raw) for (const k of ['pos', 'neg']) mem[k] = (raw[k] || []).map(s => {
+      const b = atob(s), a = new Float32Array(b.length);
+      for (let i = 0; i < b.length; i++) a[i] = ((b.charCodeAt(i) << 24) >> 24) / 127;
+      return norm(a);
+    });
+  } catch (e) {}
+}
+function save() {
+  try {
+    const enc = v => { let s = ''; for (const x of v) s += String.fromCharCode(Math.max(-127, Math.min(127, Math.round(x * 127 * 4))) & 255); return btoa(s); };
+    localStorage.setItem(KEY, JSON.stringify({pos: mem.pos.map(enc), neg: mem.neg.map(enc)}));
+  } catch (e) {}
+  stats();
+}
+function norm(a) { let s = 0; for (const x of a) s += x * x; s = Math.sqrt(s) || 1; for (let i = 0; i < a.length; i++) a[i] /= s; return a; }
+function cos(a, b) { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * b[i]; return s; }
+function best(v, list) { let m = 0; for (const x of list) { const c = cos(v, x); if (c > m) m = c; } return m; }
+function stats() {
+  $('stats').textContent = mem.pos.length || mem.neg.length
+    ? `Learned so far: ${mem.pos.length} car examples saved, ${mem.neg.length} corrections from you.`
+    : 'Nothing learned yet.';
+}
+
+// ---- models (weights ship as base64 JSON beside the page) ----
+async function bundle(dir, name) {
+  const m = await (await fetch(dir + '/model.json')).json();
+  const bin = new Uint8Array(m.bytes); let o = 0;
+  for (let k = 0; k < m.parts; k++) {
+    status(`Loading the ${name}… ${Math.round(100 * k / m.parts)}%`);
+    const r = await fetch(`${dir}/w${k}.json`);
+    if (!r.ok) throw new Error(`${name} part ${k} failed (${r.status})`);
+    const b = atob(await r.json());
+    for (let i = 0; i < b.length; i++) bin[o++] = b.charCodeAt(i);
+  }
+  return tf.io.fromMemory({modelTopology: m.modelTopology, format: m.format, generatedBy: m.generatedBy, convertedBy: m.convertedBy,
+    weightSpecs: m.weightsManifest.flatMap(g => g.weights), weightData: bin.buffer, signature: m.signature, userDefinedMetadata: m.userDefinedMetadata});
+}
+function status(t) { $('loadTxt').textContent = t; $('homeStatus').textContent = t; }
+
+// ---- models ----
+let loading = null;
+function models() {
+  if (!loading) loading = (async () => {
+    try { await tf.setBackend('webgl'); } catch (e) {}
+    await tf.ready();
+    if (tf.getBackend() !== 'webgl') { try { await tf.setBackend('cpu'); } catch (e) {} }
+    det = await cocoSsd.load({base: 'lite_mobilenet_v2', modelUrl: await bundle('ssd', 'car model')});
+    try {
+      const m = await tf.loadLayersModel(await bundle('mn', 'learning model'));
+      feat = tf.model({inputs: m.inputs, outputs: m.getLayer('global_average_pooling2d_1').output});
+      tf.tidy(() => feat.predict(tf.zeros([1, 224, 224, 3])));
+    } catch (e) { feat = null; report('Learning is off: ' + e.message); }
+    status(`Ready (${tf.getBackend()})`);
+  })().catch(e => { loading = null; status('Model failed to load. Tap to retry.'); report('Model load: ' + (e.message || e)); throw e; });
+  return loading;
+}
+
+// ---- sources ----
+function srcSize() {
+  if (mode === 'image') return [image.naturalWidth, image.naturalHeight];
+  return [vid.videoWidth, vid.videoHeight];
+}
+function resize() {
+  const d = Math.min(devicePixelRatio || 1, 2);
+  cv.width = Math.round(innerWidth * d); cv.height = Math.round(innerHeight * d);
+  src.width = 416; src.height = Math.round(416 * cv.height / cv.width);
+}
+addEventListener('resize', resize);
+
+function grab() {
+  if (mode === 'image' ? !image?.naturalWidth : vid.readyState < 2) return false;
+  const [vw, vh] = srcSize(); if (!vw) return false;
+  const W = cv.width, H = cv.height, s = Math.max(W / vw, H / vh);
+  crop = {sw: W / s, sh: H / s, scale: s}; crop.sx = (vw - crop.sw) / 2; crop.sy = (vh - crop.sh) / 2;
+  const el = mode === 'image' ? image : vid;
+  ctx.drawImage(el, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, W, H);
+  sctx.drawImage(el, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, src.width, src.height);
+  return true;
+}
+
+async function detect() {
+  busy = true;
+  try {
+    const raw = await det.detect(src, 20, 0.22);
+    let c = raw.filter(d => VEH[d.class]).slice(0, 8);
+    const k = cv.width / src.width;
+    c.forEach(d => { d.box = d.bbox.map(v => v * k); });
+    if (c.length && feat) {
+      const boxes = c.map(d => { const [x, y, w, h] = d.bbox; return [y / src.height, x / src.width, (y + h) / src.height, (x + w) / src.width]; });
+      const vecs = tf.tidy(() => {
+        const img = tf.browser.fromPixels(src).toFloat().expandDims();
+        const cr = tf.image.cropAndResize(img, boxes, c.map(() => 0), [224, 224]).div(127.5).sub(1);
+        return feat.predict(cr);
+      });
+      const arr = await vecs.array(); vecs.dispose();
+      c.forEach((d, i) => { d.vec = norm(Float32Array.from(arr[i])); });
+    }
+    const out = [];
+    for (const d of c) {
+      if (!d.vec) { if (d.score >= 0.5) out.push(d); continue; }
+      const p = best(d.vec, mem.pos), n = best(d.vec, mem.neg);
+      if (n > 0.8 && n >= p) continue;                     // you told it this isn't a car
+      if (d.score >= 0.5) out.push(d);
+      else if (p > 0.86 && p > n + 0.04) { d.learned = true; out.push(d); }  // faint car it recognises
+    }
+    // self-training: keep a confident detection every ~1.5 s
+    const now = performance.now();
+    if (now - lastSelf > 1500) {
+      const top = out.filter(d => d.score > 0.8).sort((a, b) => b.score - a.score)[0];
+      if (top && best(top.vec, mem.pos) < 0.97 && best(top.vec, mem.neg) < 0.8) {
+        mem.pos.push(top.vec); if (mem.pos.length > 400) mem.pos.shift(); lastSelf = now; save();
+      }
+    }
+    dets = out;
+  } catch (e) { report('Detect: ' + (e.message || e)); }
+  const t = performance.now(); if (lastT) fpsS = fpsS * 0.8 + 200 / (t - lastT); lastT = t;
+  busy = false;
+}
+
+// ---- drawing ----
+function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect ? ctx.roundRect(x, y, w, h, r) : ctx.rect(x, y, w, h); }
+function drawBoxes() {
+  const W = cv.width, d = W / innerWidth, f = Math.max(...srcSize()) * crop.scale / (2 * Math.tan(34 * Math.PI / 180));
+  ctx.lineWidth = 3 * d; ctx.font = `700 ${13 * d}px -apple-system,system-ui,sans-serif`; ctx.textBaseline = 'middle';
+  for (const o of dets) {
+    const [x, y, w, h] = o.box;
+    ctx.strokeStyle = '#ffd23f'; ctx.setLineDash(o.learned ? [8 * d, 6 * d] : []);
+    rr(x, y, w, h, 6 * d); ctx.stroke(); ctx.setLineDash([]);
+    const realW = o.class === 'car' ? 1.8 : 2.5, m = realW * f / w;
+    const t = `${VEH[o.class]} ${Math.round(o.score * 100)}%${isFinite(m) && m < 200 ? ` · ~${Math.round(m)} m` : ''}`;
+    const tw = ctx.measureText(t).width + 16 * d, th = 22 * d, ty = y - th - 4 * d > 0 ? y - th - 4 * d : y + 4 * d;
+    ctx.fillStyle = '#ffd23f'; rr(x - 1.5 * d, ty, tw, th, 11 * d); ctx.fill();
+    ctx.fillStyle = '#111'; ctx.fillText(t, x + 7 * d, ty + th / 2);
+  }
+}
+function drawPath() {
+  const W = cv.width, H = cv.height, hy = H * 0.52, cx = W / 2, hw0 = W * 0.2;
+  const half = y => hw0 * (y - hy) / (H - hy);
+  let end = hy + H * 0.07;
+  for (const o of dets) {
+    const [x, y, w, h] = o.box, by = y + h; if (by <= hy + 4) continue;
+    const hw = half(by), ov = Math.min(x + w, cx + hw) - Math.max(x, cx - hw);
+    if (ov > hw * 0.5 && by > end) end = Math.min(by, H * 0.97);
+  }
+  pathEnd = pathEnd == null ? end : pathEnd + (end - pathEnd) * 0.35;
+  const e = pathEnd, he = half(e);
+  const g = ctx.createLinearGradient(0, H, 0, e);
+  g.addColorStop(0, 'rgba(47,123,255,.55)'); g.addColorStop(1, 'rgba(47,123,255,.12)');
+  ctx.beginPath(); ctx.moveTo(cx - hw0, H); ctx.lineTo(cx - he, e); ctx.lineTo(cx + he, e); ctx.lineTo(cx + hw0, H); ctx.closePath();
+  ctx.fillStyle = g; ctx.fill();
+  ctx.strokeStyle = 'rgba(120,175,255,.9)'; ctx.lineWidth = 2.5 * W / innerWidth;
+  ctx.beginPath(); ctx.moveTo(cx - hw0, H); ctx.lineTo(cx - he, e); ctx.moveTo(cx + hw0, H); ctx.lineTo(cx + he, e); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(cx - he, e); ctx.lineTo(cx + he, e); ctx.lineWidth = 4 * W / innerWidth; ctx.stroke();
+}
+function loop() {
+  if (!running) return;
+  if (!det) { grab(); requestAnimationFrame(loop); return; }
+  if (mode === 'video' && !stream && !paused && vid.paused && vid.readyState >= 2) vid.play().catch(() => {});
+  if (!paused || mode === 'image') {
+    if (det && grab()) {
+      if (!busy && !(mode === 'image' && image.done)) { detect(); if (mode === 'image') image.done = true; }
+      if (showPath) drawPath();
+      drawBoxes();
+      const n = dets.length;
+      $('count').innerHTML = `<b>${n}</b> ${n === 1 ? 'vehicle' : 'vehicles'}`;
+      $('fps').textContent = mode === 'image' ? 'photo' : `${fpsS.toFixed(0)} fps`;
+    }
+  }
+  requestAnimationFrame(loop);
+}
+
+// ---- teaching by tap ----
+cv.addEventListener('click', e => {
+  const d = cv.width / innerWidth, px = e.clientX * d, py = e.clientY * d;
+  const hit = dets.filter(o => { const [x, y, w, h] = o.box; return px >= x && px <= x + w && py >= y && py <= y + h; })
+                  .sort((a, b) => a.box[2] * a.box[3] - b.box[2] * b.box[3])[0];
+  if (!hit || !hit.vec) return;
+  const removed = mem.pos.filter(v => cos(v, hit.vec) > 0.93);
+  mem.pos = mem.pos.filter(v => cos(v, hit.vec) <= 0.93);
+  mem.neg.push(hit.vec); if (mem.neg.length > 400) mem.neg.shift();
+  lastUndo = {vec: hit.vec, removed}; save();
+  dets = dets.filter(o => o !== hit);
+  if (mode === 'image') image.done = false;
+  toast('Got it. It will skip things like that.');
+});
+$('undo').onclick = () => {
+  if (!lastUndo) return;
+  mem.neg = mem.neg.filter(v => v !== lastUndo.vec); mem.pos.push(...lastUndo.removed); lastUndo = null; save();
+  if (mode === 'image') image.done = false;
+  $('toast').style.display = 'none';
+};
+let tt;
+function toast(t) { $('toastTxt').textContent = t; $('toast').style.display = 'flex'; clearTimeout(tt); tt = setTimeout(() => $('toast').style.display = 'none', 4000); }
+
+// ---- start / stop ----
+async function open(m) {
+  mode = m; $('home').style.display = 'none'; $('view').style.display = 'block'; resize();
+  dets = []; pathEnd = null; paused = false; $('pause').textContent = 'Pause';
+  $('pause').style.display = m === 'image' ? 'none' : '';
+  running = true; loop();
+  if (!det) { $('load').style.display = 'grid'; try { await models(); } catch (e) {} $('load').style.display = 'none'; }
+  try { navigator.wakeLock && await navigator.wakeLock.request('screen'); } catch (e) {}
+}
+function close() {
+  running = false;
+  if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+  vid.pause(); vid.removeAttribute('src'); vid.srcObject = null;
+  $('view').style.display = 'none'; $('home').style.display = 'block';
+}
+function fail(t) { const m = $('msg'); m.textContent = t; m.style.display = 'block'; }
+
+$('live').onclick = async () => {
+  $('msg').style.display = 'none';
+  try {
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error('none');
+    stream = await navigator.mediaDevices.getUserMedia({audio: false, video: {facingMode: {ideal: 'environment'}, width: {ideal: 1280}, height: {ideal: 720}}});
+  } catch (e) {
+    fail('The camera was blocked. Allow camera access for this site (Settings > Apps > Safari > Camera), or tap "Record a clip" instead.');
+    $('recL').classList.add('primary'); return;
+  }
+  vid.srcObject = stream; vid.muted = true; await vid.play().catch(() => {});
+  open('video');
+};
+function fileIn(e) {
+  const f = e.target.files[0]; e.target.value = ''; if (!f) return;
+  const url = URL.createObjectURL(f);
+  if (f.type.startsWith('image/')) {
+    image = new Image(); image.onload = () => open('image'); image.onerror = () => report('This photo could not be opened.'); image.src = url;
+  } else {
+    vid.srcObject = null; vid.muted = true; vid.playsInline = true; vid.src = url; vid.load();
+    vid.play().catch(e => report('Video: ' + e.message));
+    vid.onerror = () => report('This video could not be played (' + (vid.error?.code || '?') + ').');
+    open('video');
+  }
+}
+$('rec').onchange = fileIn; $('pick').onchange = fileIn;
+$('back').onclick = close;
+$('pause').onclick = () => { paused = !paused; $('pause').textContent = paused ? 'Resume' : 'Pause'; if (mode === 'video' && !stream) paused ? vid.pause() : vid.play(); };
+$('pathBtn').onclick = () => { showPath = !showPath; $('pathBtn').textContent = showPath ? 'Path on' : 'Path off'; if (mode === 'image') image.done = false; };
+$('reset').onclick = () => { mem = {pos: [], neg: []}; save(); };
+setTimeout(() => $('hint').style.display = 'none', 8000);
+function report(t) { const e = $('err'); e.textContent = t; e.style.display = 'block'; fail(t); console.log(t); }
+addEventListener('error', e => report('Error: ' + e.message));
+addEventListener('unhandledrejection', e => report('Error: ' + (e.reason?.message || e.reason)));
+$('homeStatus').onclick = () => { if (!loading && !det) models().catch(() => {}); };
+try { navigator.serviceWorker?.register('sw.js'); } catch (e) {}
+load(); stats();
+if (typeof tf === 'undefined' || typeof cocoSsd === 'undefined') report('The detection library did not load. Check your signal and reload.');
+else models().catch(() => {});
+}
+</script>
+</body>
+</html>
