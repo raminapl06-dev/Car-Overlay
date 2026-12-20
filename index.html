@@ -106,7 +106,7 @@ ol li{margin:4px 0}
   <button id="snap" aria-label="Freeze frame to teach"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linejoin="round"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg></button></span></div>
  <div id="holdc"></div>
  <div id="hint">Tap the camera button to freeze and teach</div>
- <div id="load"><div><div class="spin"></div><div id="loadTxt">Loading the car model…</div><p class="note">First time takes a moment (about 27 MB). After that it's quick.</p></div></div>
+ <div id="load"><div><div class="spin"></div><div id="loadTxt">Loading the car model…</div><p class="note">First time takes a moment (about 30 MB). After that it's quick.</p></div></div>
  <div id="toast"><span id="toastTxt"></span><button id="undo">Undo</button></div>
  <div class="bar" id="mbar"><button id="back">Back</button><button id="pause">Pause</button><button id="pathBtn">Path on</button></div>
  <div class="bar" id="lbar"><button data-c="car">Car</button><button data-c="truck">Truck</button><button data-c="bus">Bus</button><button data-c="del">Delete</button></div>
@@ -124,7 +124,8 @@ const src = document.createElement('canvas'), sctx = src.getContext('2d', {willR
 const fz = document.createElement('canvas'), fctx = fz.getContext('2d');           // frozen frame at screen size
 const NAME = {car: 'Car', truck: 'Truck', bus: 'Bus'}, COL = {car: '#ffd23f', truck: '#ff9f43', bus: '#3ee0a0'};
 const VEH = new Set(['car', 'truck', 'bus']);
-const KEY = 'caroverlay.v3', OLDKEY = 'caroverlay.v2', VER = 4;
+const KEY = 'caroverlay.v4', OLDKEY = 'caroverlay.v3', VER = 5;
+const FX = 'mn050-128-road';   // which recognition model made the saved fingerprints
 // Lines you can set in Settings (shares of screen height): where the horizon is, and where your hood starts.
 const LKEY = 'caroverlay.lines';
 let HY = 0.52, HOOD = 1;
@@ -141,29 +142,37 @@ let crop = {sx: 0, sy: 0, sw: 1, sh: 1, scale: 1};
 // ---------- what it has learned ----------
 // ex: labeled crops {c: car|truck|bus|neg, v, u: 1 if from you}; paths: {v: whole-frame vector, p: path}
 const NORULES = () => ({gaps: [], blk: [], pass: [], free: [], base: []});
-let mem = {ex: [], paths: [], rules: NORULES()};
+let mem = {ex: [], paths: [], rules: NORULES(), fx: FX};
 const enc = v => { let s = ''; for (const x of v) s += String.fromCharCode(Math.max(-127, Math.min(127, Math.round(x * 508))) & 255); return btoa(s); };
 const dec = s => { const b = atob(s), a = new Float32Array(b.length); for (let i = 0; i < b.length; i++) a[i] = ((b.charCodeAt(i) << 24) >> 24); return norm(a); };
 function fromJSON(raw) {
-  const m = {ex: [], paths: [], rules: {...NORULES(), ...(raw?.rules || {})}};
+  const m = {ex: [], paths: [], fx: raw?.fx || null, rules: {...NORULES(), ...(raw?.rules || {})}};
   if (raw?.ex) { m.ex = raw.ex.map(e => ({c: e.c, u: e.u ? 1 : 0, o: e.o ? 1 : 0, v: dec(e.v)})); m.paths = (raw.paths || []).map(p => ({v: dec(p.v), p: p.p})); }
   else if (raw) { (raw.pos || []).forEach(s => m.ex.push({c: 'car', u: 0, v: dec(s)})); (raw.neg || []).forEach(s => m.ex.push({c: 'neg', u: 1, v: dec(s)})); }
   return m;
 }
-function toJSON() { return {ex: mem.ex.map(e => ({c: e.c, u: e.u, o: e.o, v: enc(e.v)})), paths: mem.paths.map(p => ({v: enc(p.v), p: p.p})), rules: mem.rules}; }
+function toJSON() { return {ex: mem.ex.map(e => ({c: e.c, u: e.u, o: e.o, v: enc(e.v)})), paths: mem.paths.map(p => ({v: enc(p.v), p: p.p})), rules: mem.rules, fx: FX}; }
 function load() {
-  try { mem = fromJSON(JSON.parse(localStorage.getItem(KEY) || localStorage.getItem(OLDKEY) || 'null')); } catch (e) {}
+  try {
+    const cur = JSON.parse(localStorage.getItem(KEY) || 'null');
+    if (cur) mem = fromJSON(cur);
+    else {   // older version: the fingerprints came from the smaller model, so only the path rules carry over
+      const old = JSON.parse(localStorage.getItem(OLDKEY) || 'null');
+      if (old?.rules) mem.rules = {...NORULES(), ...old.rules};
+      mem.fx = FX;
+    }
+  } catch (e) {}
 }
 function save() {
-  retrain();
+  retrain(); try { fitPath(); } catch (e) {}
   try { localStorage.setItem(KEY, JSON.stringify(toJSON())); } catch (e) { report('Could not save learning: storage full?'); }
   stats();
 }
 function cap() {
   const auto = mem.ex.filter(e => !e.u), mine = mem.ex.filter(e => e.u);
   mem.ex = [...mine.slice(-1600), ...auto.slice(-400)];
-  mem.paths = mem.paths.slice(-200);
   for (const k in mem.rules) mem.rules[k] = mem.rules[k].slice(-40);
+  mem.paths = mem.paths.slice(-300);
 }
 function norm(a) { let s = 0; for (const x of a) s += x * x; s = Math.sqrt(s) || 1; for (let i = 0; i < a.length; i++) a[i] /= s; return a; }
 function cos(a, b) { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * b[i]; return s; }
@@ -242,6 +251,69 @@ function classifyKnn(v) {
   const sim = c ? Math.max(...near.filter(n => n.e.c === c).map(n => n.s)) : 0;
   return {c, sim};
 }
+// ---------- small pictures of what you taught (IndexedDB), so a new model can relearn from them ----------
+let dbp = null;
+function db() {
+  if (!dbp) dbp = new Promise((res, rej) => { const r = indexedDB.open('caroverlay', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('shots', {keyPath: 'id', autoIncrement: true});
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+  return dbp;
+}
+async function shots(op, arg) {
+  try {
+    const d = await db(), tx = d.transaction('shots', op === 'all' ? 'readonly' : 'readwrite'), st = tx.objectStore('shots');
+    const done = new Promise(r => { tx.oncomplete = r; tx.onerror = r; });
+    if (op === 'add') { const ids = []; for (const x of arg) { const q = st.add(x); q.onsuccess = () => ids.push(q.result); } await done; return ids; }
+    if (op === 'all') { const q = st.getAll(); await done; return q.result || []; }
+    if (op === 'del') arg.forEach(id => st.delete(id));
+    if (op === 'clear') st.clear();
+    await done;
+  } catch (e) { return op === 'all' || op === 'add' ? [] : undefined; }
+}
+const toBlob = c => new Promise(r => c.toBlob(r, 'image/jpeg', 0.85));
+async function keepShots(items, p) {
+  const W = fz.width, H = fz.height, k = W / cv.width, rec = [];
+  for (const it of items) {               // the box plus 20% around it, at most 160 px
+    const [x, y, w, h] = it.box.map(v => v * k), mx = w * 0.2, my = h * 0.2;
+    const sx = Math.max(0, x - mx), sy = Math.max(0, y - my), ex = Math.min(W, x + w + mx), ey = Math.min(H, y + h + my);
+    const sc = Math.min(1, 160 / Math.max(ex - sx, ey - sy)), c = document.createElement('canvas');
+    c.width = Math.max(8, Math.round((ex - sx) * sc)); c.height = Math.max(8, Math.round((ey - sy) * sc));
+    c.getContext('2d').drawImage(fz, sx, sy, ex - sx, ey - sy, 0, 0, c.width, c.height);
+    rec.push({kind: 'box', c: it.c, inner: [(x - sx) * sc, (y - sy) * sc, w * sc, h * sc], blob: await toBlob(c)});
+  }
+  if (p) {                                // the road area, for the path
+    const [, ry, , rh] = roadBox().map(v => v * k), c = document.createElement('canvas');
+    c.width = 256; c.height = Math.max(16, Math.round(256 * rh / W));
+    c.getContext('2d').drawImage(fz, 0, ry, W, rh, 0, 0, c.width, c.height);
+    rec.push({kind: 'road', p: {...p}, blob: await toBlob(c)});
+  }
+  return shots('add', rec);
+}
+async function rebuild() {                // re-create every fingerprint with the current model
+  const all = await shots('all'); if (!all.length) { mem.fx = FX; save(); return; }
+  status(`Updating ${all.length} saved examples to the new model…`);
+  const ex = [], paths = [];
+  for (const s of all) {
+    try {
+      const bmp = await createImageBitmap(s.blob), c = document.createElement('canvas'); c.width = bmp.width; c.height = bmp.height;
+      c.getContext('2d').drawImage(bmp, 0, 0);
+      const f = document.createElement('canvas'); f.width = c.width; f.height = c.height;
+      const fc = f.getContext('2d'); fc.translate(f.width, 0); fc.scale(-1, 1); fc.drawImage(c, 0, 0);
+      const W = c.width, H = c.height;
+      if (s.kind === 'road') {
+        const [a] = await embed(c, [[0, 0, W, H]], W, H), [m] = await embed(f, [[0, 0, W, H]], W, H);
+        paths.push({v: a, p: s.p}, {v: m, p: mirP(s.p)});
+      } else {
+        const [x, y, w, h] = s.inner, j = [[x, y, w, h], [x - w * 0.08, y, w, h], [x + w * 0.08, y - h * 0.06, w, h], [x - w * 0.06, y - h * 0.06, w * 1.12, h * 1.12], [x + w * 0.05, y + h * 0.05, w * 0.9, h * 0.9]];
+        const mir = b => [W - b[0] - b[2], b[1], b[2], b[3]];
+        const a = await embed(c, j.slice(0, 4), W, H), m = await embed(f, [mir(j[0]), mir(j[1]), mir(j[2]), mir(j[4])], W, H);
+        [...a, ...m].forEach((v, k) => ex.push({c: s.c, u: 1, o: k ? 0 : 1, v}));
+      }
+    } catch (e) {}
+  }
+  mem.ex = [...ex, ...mem.ex.filter(e => !e.u && mem.fx === FX)]; mem.paths = paths; mem.fx = FX; cap(); save();
+}
+
 // ---------- path rules learned from your edits ----------
 // Newest examples count most (each older one counts 0.7x), so one save already moves things a lot.
 function recent(list, f) { let t = 0, w = 0; list.forEach((x, i) => { const k = 0.7 ** (list.length - 1 - i); t += k * f(x); w += k; }); return w ? t / w : null; }
@@ -265,22 +337,36 @@ function baseShape() {         // your usual path when the road ahead is clear
   const out = {...DEF}, F = mem.rules.free, B = mem.rules.base;
   if (F.length) for (const k in DEF) out[k] = recent(F, x => x[k]);
   if (B.length) { out.bx = recent(B, x => x.bx); out.w = recent(B, x => x.w); }
+  out.cx = out.ex = out.bx;          // straight by default: curves come from the scene model, so one curved save doesn't bend every road
   return out;
 }
 function ruleText() {
   const R = mem.rules; if (!R.gaps.length && !R.free.length && !R.pass.length) return '';
   return `Path: stops ${Math.round(gap() * 100)}% of a car's height before it, for cars covering at least ${Math.round(thr() * 100)}% of the path.`;
 }
-// Scene model: blend toward paths you drew in scenes that look like this one.
+// Scene model: kernel ridge regression from the road's fingerprint to how the path bends and how far it goes.
+// It's fitted after every save; in scenes unlike anything you've saved it falls back to your usual path.
+const PK = ['cx', 'cy', 'ex', 'ey'];
+let pm = null;
+const kern = (a, b) => Math.exp((cos(a, b) - 1) / 0.05);
+function fitPath() {
+  const P = mem.paths.filter(p => p.v.length === (feat?.outputs[0].shape[1] || p.v.length)), n = P.length;
+  if (!n) { pm = null; return; }
+  const base = baseShape(), A = [], lam = 0.3;
+  for (let i = 0; i < n; i++) { A.push(new Float64Array(n + PK.length)); for (let j = 0; j < n; j++) A[i][j] = kern(P[i].v, P[j].v) + (i === j ? lam : 0);
+    PK.forEach((k, m) => A[i][n + m] = P[i].p[k] - base[k]); }
+  for (let c = 0; c < n; c++) {               // Gaussian elimination (the matrix is symmetric positive definite)
+    const pv = A[c][c]; for (let j = c; j < n + PK.length; j++) A[c][j] /= pv;
+    for (let r = 0; r < n; r++) if (r !== c && A[r][c]) { const f = A[r][c]; for (let j = c; j < n + PK.length; j++) A[r][j] -= f * A[c][j]; }
+  }
+  pm = {V: P.map(p => p.v), W: A.map(r => r.slice(n))};
+}
 function predictPath(v) {
   const base = baseShape();
-  if (!v || !mem.paths.length) return base;
-  const near = mem.paths.map(p => ({p: p.p, s: cos(v, p.v)})).sort((a, b) => b.s - a.s).slice(0, 5);
-  const top = near[0].s; if (top < 0.8) return base;
-  const out = {}; let tw = 0;
-  for (const n of near) { const w = Math.exp((n.s - top) / 0.02); tw += w; for (const k in DEF) out[k] = (out[k] || 0) + w * n.p[k]; }
-  const conf = Math.min(1, (top - 0.8) / 0.1);
-  for (const k in DEF) out[k] = base[k] + (out[k] / tw - base[k]) * conf;
+  if (!v || !pm || v.length !== pm.V[0].length) return base;
+  const out = {...base};
+  pm.V.forEach((x, i) => { const k = kern(v, x); if (k > 1e-4) PK.forEach((key, m) => out[key] += k * pm.W[i][m]); });
+  out.ey = Math.max(HY + 0.02, Math.min(HOOD - 0.02, out.ey));
   return out;
 }
 
@@ -309,13 +395,15 @@ function models() {
     if (tf.getBackend() !== 'webgl') { try { await tf.setBackend('cpu'); } catch (e) {} }
     det = await cocoSsd.load({base: 'lite_mobilenet_v2', modelUrl: await bundle('ssd', 'car model')});
     try {
-      const m = await tf.loadLayersModel(await bundle('mn', 'learning model'));
+      const m = await tf.loadLayersModel(await bundle('mn2', 'learning model'));
       feat = tf.model({inputs: m.inputs, outputs: m.getLayer('global_average_pooling2d_1').output});
       ES = feat.inputs[0].shape[1] || 128;
       tf.tidy(() => feat.predict(tf.zeros([EB, ES, ES, 3]))).dispose?.();
     } catch (e) { feat = null; report('Learning is off: ' + e.message); }
     status('Warming up…');
     const warm = document.createElement('canvas'); warm.width = 320; warm.height = 640; await det.detect(warm, 30, 0.15);
+    if (feat && mem.fx !== FX) await rebuild();
+    if (feat) { retrain(); fitPath(); }
     status(`Ready (${tf.getBackend()})`);
     if (/Model|library|Error/.test($('errTxt').textContent)) clearErr();   // an earlier hiccup that it recovered from
   })().catch(e => { loading = null; status('Model failed to load. Tap to retry.'); report('Model load: ' + (e.message || e)); throw e; });
@@ -340,8 +428,8 @@ function grab() {
 }
 // Embed up to 8 boxes (given in screen px) from a canvas laid out like the screen. Always a batch of 8,
 // so the GPU never compiles new shaders mid-drive. A null box means "the whole frame".
-async function embed(canvas, boxes) {
-  const out = [], W = cv.width, H = cv.height;
+async function embed(canvas, boxes, W = cv.width, H = cv.height) {
+  const out = [];
   for (let s = 0; s < boxes.length; s += EB) {
     const part = boxes.slice(s, s + EB), nb = [];
     for (let i = 0; i < EB; i++) {
@@ -374,7 +462,7 @@ async function analyze(canvas, wantEmb) {
   const c = [...strong, ...(hasMine ? faint : faint.filter(d => VEH.has(d.class)))].slice(0, 7);
   let fv = null;
   if (feat && wantEmb) {
-    const vs = await embed(canvas, [...c.map(d => d.box), null]);
+    const vs = await embed(canvas, [...c.map(d => d.box), roadBox()]);
     c.forEach((d, i) => { d.vec = vs[i]; }); fv = vs[c.length];
   }
   const out = [];
@@ -550,6 +638,8 @@ function liveTap(px, py) {
 
 // ---------- freeze & edit ----------
 let ed = null;   // {boxes:[{box,cls,orig,vec}], removed:[], path, sel, drag}
+function roadBox() { const W = cv.width, H = cv.height; return [0, HY * H, W, Math.max(0.05, HOOD - HY) * H]; }
+const mirP = p => ({...p, bx: 1 - p.bx, cx: 1 - p.cx, ex: 1 - p.ex});
 function cutPath(p, t) {       // the same path, ending at t (so you edit what you saw)
   if (t >= 0.999) return {...p};
   const q = {...p}, [x, y] = bez(p, t), [cx, cy] = bez(p, t / 2), [bx] = bez(p, 0);
@@ -749,7 +839,7 @@ $('save').onclick = async () => {
     const before = mem.ex.slice(), beforeP = mem.paths.slice(), beforeR = JSON.parse(JSON.stringify(mem.rules));
     // every box becomes 8 examples: as drawn, nudged, bigger, smaller, and mirrored
     const W = cv.width, jit = b => { const [x, y, w, h] = b; return [b, [x - w * 0.08, y, w, h], [x + w * 0.08, y - h * 0.06, w, h], [x - w * 0.06, y - h * 0.06, w * 1.12, h * 1.12], [x + w * 0.05, y + h * 0.05, w * 0.9, h * 0.9]]; };
-    const mir = b => [W - b[0] - b[2], b[1], b[2], b[3]];
+    const mir = (b, w = W) => [w - b[0] - b[2], b[1], b[2], b[3]];
     const items = [...ed.boxes.map(b => ({c: b.cls, box: b.box})), ...ed.removed.map(b => ({c: 'neg', box: b.was}))];
     const fresh = [];
     for (const it of items) {
@@ -757,7 +847,7 @@ $('save').onclick = async () => {
       it.v = a[0];
       [...a, ...m].forEach((v, k) => fresh.push({c: it.c, u: 1, o: k ? 0 : 1, v}));
     }
-    const vs = await embed(small, [null]);
+    const vs = await embed(small, [roadBox()]), vsM = await embed(flip, [roadBox()]);
     // a new decision replaces older ones that look the same (yours and automatic)
     mem.ex = mem.ex.filter(e => !fresh.some(f => f.c !== e.c && cos(f.v, e.v) > (e.u ? 0.95 : 0.9)));
     mem.ex.push(...fresh);
@@ -765,13 +855,14 @@ $('save').onclick = async () => {
     const R = mem.rules, st = edStop(ed), H = cv.height, ey = ed.path.ey * H;
     R.base.push({bx: ed.path.bx, w: ed.path.w});
     if (st) { R.gaps.push(Math.max(-0.3, Math.min(1.5, st.g))); R.blk.push(st.ov); }
-    else { R.free.push({...ed.path}); mem.paths.push({v: vs[vs.length - 1], p: {...ed.path}}); }
+    else { R.free.push({...ed.path}); mem.paths.push({v: vs[0], p: {...ed.path}}, {v: vsM[0], p: mirP(ed.path)}); }
+    lastShots = await keepShots(items, st ? null : ed.path);
     for (const b of ed.boxes) {     // cars the path runs past (they're closer than its end) taught as "not in front"
       if (st?.b === b) continue;
       const by = b.box[1] + b.box[3], ov = overlap(ed.path, b.box);
       if (by > ey + b.box[3] * 0.4 && by > HY * H && ov > 0) R.pass.push(ov);
     }
-    cap(); save(); lastUndo = before; lastUndoP = beforeP; lastUndoR = beforeR;
+    mem.fx = FX; cap(); save(); lastUndo = before; lastUndoP = beforeP; lastUndoR = beforeR;
     path = st ? {...path, bx: ed.path.bx, w: ed.path.w} : {...ed.path};
     if (queue.length && qi + 1 < queue.length) { $('save').disabled = false; await showFrame(qi + 1); return; }
     queue = []; endEdit();
@@ -780,10 +871,10 @@ $('save').onclick = async () => {
   } catch (e) { report('Save: ' + (e.message || e)); }
   $('save').disabled = false;
 };
-let lastUndoP = null, lastUndoR = null;
+let lastUndoP = null, lastUndoR = null, lastShots = null;
 $('undo').onclick = () => {
   if (!lastUndo) return;
-  mem.ex = lastUndo; if (lastUndoP) mem.paths = lastUndoP; if (lastUndoR) mem.rules = lastUndoR; lastUndo = lastUndoP = lastUndoR = null; save();
+  mem.ex = lastUndo; if (lastUndoP) mem.paths = lastUndoP; if (lastShots) { shots('del', lastShots); lastShots = null; } if (lastUndoR) mem.rules = lastUndoR; lastUndo = lastUndoP = lastUndoR = null; save();
   if (mode === 'image') image.done = false;
   $('toast').style.display = 'none';
 };
@@ -840,7 +931,7 @@ $('rec').onchange = fileIn; $('pick').onchange = fileIn;
 $('back').onclick = close;
 $('pause').onclick = () => { paused = !paused; $('pause').textContent = paused ? 'Resume' : 'Pause'; if (mode === 'video' && !stream) paused ? vid.pause() : vid.play(); };
 $('pathBtn').onclick = () => { showPath = !showPath; $('pathBtn').textContent = showPath ? 'Path on' : 'Path off'; if (mode === 'image') image.done = false; };
-$('reset').onclick = () => { mem = {ex: [], paths: [], rules: NORULES()}; path = {...DEF}; save(); };
+$('reset').onclick = () => { mem = {ex: [], paths: [], rules: NORULES(), fx: FX}; path = {...DEF}; shots('clear'); save(); };
 $('exp').onclick = () => {
   const blob = new Blob([JSON.stringify(toJSON())], {type: 'application/json'}), a = document.createElement('a');
   a.href = URL.createObjectURL(blob); a.download = `car-overlay-learning-${new Date().toLocaleDateString('en-CA')}.json`;
@@ -850,6 +941,7 @@ $('imp').onchange = async e => {
   const f = e.target.files[0]; e.target.value = ''; if (!f) return;
   try {
     const m = fromJSON(JSON.parse(await f.text()));
+    if (m.fx !== FX) { m.ex = []; m.paths = []; }   // fingerprints from another model can't be mixed in
     mem.ex.push(...m.ex); mem.paths.push(...m.paths); for (const k in m.rules) mem.rules[k].push(...m.rules[k]); cap(); save();
     fail(`Imported ${m.ex.length} boxes and ${m.paths.length} path examples.`);
   } catch (err) { fail('That file could not be imported.'); }
