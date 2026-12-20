@@ -135,7 +135,8 @@ const FX = 'mn050-128-road';   // which recognition model made the saved fingerp
 const LKEY = 'caroverlay.lines';
 let HY = 0.52, HOOD = 1;
 try { const l = JSON.parse(localStorage.getItem(LKEY) || 'null'); if (l) { HY = l.hy; HOOD = l.hood; } } catch (e) {}
-const DEF = {bx: 0.5, cx: 0.5, cy: 0.74, ex: 0.5, ey: 0.6, w: 0.2};
+const DEF = {bx: 0.5, cx: 0.5, cy: 0.74, ex: 0.5, ey: 0.6, w: 0.2, o1: 0, o2: 0, o3: 0, o4: 0, o5: 0};
+const OK = ['o1', 'o2', 'o3', 'o4', 'o5'];   // sideways nudges at 1/6 … 5/6 of the way along the path
 function fitDef() { DEF.ey = HY + 0.08; DEF.cy = (HOOD + DEF.ey) / 2; }
 fitDef();               // default path (screen shares)
 let det = null, feat = null, stream = null, image = null, mode = null;
@@ -340,9 +341,9 @@ function thr() {                                                                
 }
 function baseShape() {         // your usual path when the road ahead is clear
   const out = {...DEF}, F = mem.rules.free, B = mem.rules.base;
-  if (F.length) for (const k in DEF) out[k] = recent(F, x => x[k]);
+  if (F.length) for (const k in DEF) out[k] = recent(F, x => x[k] ?? DEF[k]);
   if (B.length) { out.bx = recent(B, x => x.bx); out.w = recent(B, x => x.w); }
-  out.cx = out.ex = out.bx;          // straight by default: curves come from the scene model, so one curved save doesn't bend every road
+  out.cx = out.ex = out.bx; for (const k of OK) out[k] = 0;          // straight by default: curves come from the scene model, so one curved save doesn't bend every road
   return out;
 }
 function ruleText() {
@@ -351,7 +352,7 @@ function ruleText() {
 }
 // Scene model: kernel ridge regression from the road's fingerprint to how the path bends and how far it goes.
 // It's fitted after every save; in scenes unlike anything you've saved it falls back to your usual path.
-const PK = ['cx', 'cy', 'ex', 'ey'];
+const PK = ['cx', 'cy', 'ex', 'ey', ...OK];
 let pm = null;
 const kern = (a, b) => Math.exp((cos(a, b) - 1) / 0.05);
 function fitPath() {
@@ -359,7 +360,7 @@ function fitPath() {
   if (!n) { pm = null; return; }
   const base = baseShape(), A = [], lam = 0.3;
   for (let i = 0; i < n; i++) { A.push(new Float64Array(n + PK.length)); for (let j = 0; j < n; j++) A[i][j] = kern(P[i].v, P[j].v) + (i === j ? lam : 0);
-    PK.forEach((k, m) => A[i][n + m] = P[i].p[k] - base[k]); }
+    PK.forEach((k, m) => A[i][n + m] = (P[i].p[k] ?? 0) - base[k]); }
   for (let c = 0; c < n; c++) {               // Gaussian elimination (the matrix is symmetric positive definite)
     const pv = A[c][c]; for (let j = c; j < n + PK.length; j++) A[c][j] /= pv;
     for (let r = 0; r < n; r++) if (r !== c && A[r][c]) { const f = A[r][c]; for (let j = c; j < n + PK.length; j++) A[r][j] -= f * A[c][j]; }
@@ -522,10 +523,16 @@ function track(out) {
 }
 
 // ---------- path geometry ----------
-function bez(p, t) {
+function bez0(p, t) {          // the smooth curve without the bend dots
   const W = cv.width, H = cv.height, a = [p.bx * W, HOOD * H], c = [p.cx * W, p.cy * H], e = [p.ex * W, Math.max(p.ey, HY + 0.02) * H], u = 1 - t;
   return [u * u * a[0] + 2 * u * t * c[0] + t * t * e[0], u * u * a[1] + 2 * u * t * c[1] + t * t * e[1]];
 }
+function bend(p, t) {          // Catmull-Rom through 0, o1…o5, 0 at t = 0, 1/6 … 1
+  const v = [0, ...OK.map(k => p[k] || 0), 0], f = Math.min(5.999, Math.max(0, t * 6)), i = Math.floor(f), u = f - i;
+  const p0 = v[Math.max(0, i - 1)], p1 = v[i], p2 = v[i + 1], p3 = v[Math.min(6, i + 2)];
+  return 0.5 * (2 * p1 + (-p0 + p2) * u + (2 * p0 - 5 * p1 + 4 * p2 - p3) * u * u + (-p0 + 3 * p1 - 3 * p2 + p3) * u * u * u);
+}
+function bez(p, t) { const [x, y] = bez0(p, t); return [x + bend(p, t) * cv.width, y]; }
 function halfAt(p, y) { const H = cv.height, hy = HY * H; return p.w * cv.width * Math.max(0.06, (y - hy) / (H - hy)); }
 function tAtY(p, y) {          // first point along the path that reaches height y
   for (let i = 1; i <= 60; i++) { const t = i / 60; if (bez(p, t)[1] <= y) return t; }
@@ -667,15 +674,18 @@ function liveTap(px, py) {
 // ---------- freeze & edit ----------
 let ed = null;   // {boxes:[{box,cls,orig,vec}], removed:[], path, sel, drag}
 function roadBox() { const W = cv.width, H = cv.height; return [0, HY * H, W, Math.max(0.05, HOOD - HY) * H]; }
-const mirP = p => ({...p, bx: 1 - p.bx, cx: 1 - p.cx, ex: 1 - p.ex});
+const mirP = p => { const q = {...p, bx: 1 - p.bx, cx: 1 - p.cx, ex: 1 - p.ex}; for (const k of OK) q[k] = -(p[k] || 0); return q; };
 function cutPath(p, t) {       // the same path, ending at t (so you edit what you saw)
   if (t >= 0.999) return {...p};
-  const q = {...p}, [x, y] = bez(p, t), [cx, cy] = bez(p, t / 2), [bx] = bez(p, 0);
+  const q = {...p}, [x, y] = bez0(p, t), [cx, cy] = bez0(p, t / 2), [bx] = bez0(p, 0);
   q.ex = x / cv.width; q.ey = y / cv.height; q.cx = (2 * cx - (bx + x) / 2) / cv.width; q.cy = (2 * cy - (HOOD * cv.height + y) / 2) / cv.height;
+  OK.forEach((k, i) => q[k] = bend(p, t * (i + 1) / 6));   // keep the bends where they were
+  q.ex += bend(p, t);
   return q;
 }
 function openEditor(frame, list, p) {
   fz.width = cv.width; fz.height = cv.height; fctx.drawImage(frame, 0, 0, fz.width, fz.height);
+  vw = {s: 1, ox: 0, oy: 0}; fingers.clear(); pinch = null;
   ed = {boxes: list.map(o => ({box: (o.target || o.box).slice(), cls: o.cls, orig: o.cls, vec: o.vec, was: (o.target || o.box).slice()})),
         removed: [], path: p, sel: null, drag: null};
   editing = true; vid.style.visibility = 'hidden'; if (!stream && mode === 'video') vid.pause();
@@ -685,7 +695,7 @@ function openEditor(frame, list, p) {
   $('save').textContent = queue.length > 1 && qi + 1 < queue.length ? 'Save, next' : 'Save';
   $('count').innerHTML = queue.length ? `Frame <b>${qi + 1}</b> of ${queue.length}` : 'Teaching';
   hint(qi > 0 ? 'Checked again with what you just taught. Fix anything still wrong, then Save.' :
-    'Drag the top dot to set where the path stops, the middle dot to curve it, the light dot for width, or slide the path sideways. Drag on empty space to draw a box; tap a box to label it.');
+    'Two fingers to zoom. Drag the big dot to set where the path stops, the small dots to follow the lane, the light dot for width, or slide the path sideways. Drag on empty space to draw a box; tap a box to label it.');
 }
 function screenFrame() {      // a copy of what's on screen right now
   if (mode !== 'image' && !grab()) return null;
@@ -749,12 +759,11 @@ function endEdit() {
   hint('');
 }
 function handles() {
-  const p = ed.path, W = cv.width, H = cv.height, yb = Math.min(H - 120 * W / innerWidth, HOOD * H - 20 * W / innerWidth);   // above the button bar and the hood
-  const [mx, my] = bez(p, 0.5);
+  const p = ed.path, W = cv.width, H = cv.height;
   return [
-    {k: 'c', x: mx, y: my},
+    ...OK.map((k, i) => { const [x, y] = bez(p, (i + 1) / 6); return {k, x, y}; }),
     {k: 'e', x: p.ex * W, y: p.ey * H},
-    {k: 'w', x: p.bx * W + halfAt(p, yb), y: yb},
+    (() => { const [x, y] = bez(p, 0.25); return {k: 'w', x: x + halfAt(p, y), y}; })(),   // right edge, a quarter of the way up
   ];
 }
 function corners(b) { const [x, y, w, h] = b.box; return [[x, y], [x + w, y], [x, y + h], [x + w, y + h]]; }
@@ -772,6 +781,8 @@ function edStop(e) {
 }
 function drawEditor() {
   const d = cv.width / innerWidth;
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = '#000'; ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.setTransform(vw.s, 0, 0, vw.s, vw.ox, vw.oy);
   ctx.drawImage(fz, 0, 0);
   ctx.fillStyle = 'rgba(0,0,0,.15)'; ctx.fillRect(0, 0, cv.width, cv.height);
   drawPath(ed.path, 1);
@@ -779,8 +790,9 @@ function drawEditor() {
   ctx.setLineDash([6 * d, 6 * d]); ctx.strokeStyle = 'rgba(255,255,255,.6)'; ctx.lineWidth = 1.5 * d; ctx.beginPath();
   for (let i = 0; i <= 20; i++) { const [x, y] = bez(ed.path, i / 20); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); } ctx.stroke(); ctx.setLineDash([]);
   for (const h of handles()) {
-    ctx.beginPath(); ctx.arc(h.x, h.y, (h.k === 'w' ? 10 : 13) * d, 0, 7);
-    ctx.fillStyle = h.k === 'w' ? '#9cc2ff' : '#2f7bff'; ctx.fill(); ctx.lineWidth = 3 * d; ctx.strokeStyle = '#fff'; ctx.stroke();
+    const r = (h.k === 'e' ? 13 : h.k === 'w' ? 10 : 9) * d / vw.s;
+    ctx.beginPath(); ctx.arc(h.x, h.y, r, 0, 7);
+    ctx.fillStyle = h.k === 'w' ? '#9cc2ff' : h.k === 'e' ? '#2f7bff' : '#7fb0ff'; ctx.fill(); ctx.lineWidth = 3 * d / vw.s; ctx.strokeStyle = '#fff'; ctx.stroke();
   }
   const st = edStop(ed);
   for (const b of ed.boxes) {
@@ -790,26 +802,48 @@ function drawEditor() {
     if (on) for (const [cx, cy] of corners(b)) { ctx.beginPath(); ctx.arc(cx, cy, 11 * d, 0, 7); ctx.fillStyle = '#fff'; ctx.fill(); ctx.strokeStyle = col; ctx.stroke(); }
   }
   if (ed.drag?.k === 'new') { const [x, y, w, h] = ed.drag.box; ctx.setLineDash([8 * d, 6 * d]); ctx.strokeStyle = '#fff'; ctx.lineWidth = 3 * d; ctx.strokeRect(x, y, w, h); ctx.setLineDash([]); }
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
 }
 function select(b) {
   ed.sel = b; $('lbar').style.display = b ? 'flex' : 'none'; $('ebar').style.display = b ? 'none' : 'flex';
   document.querySelectorAll('#lbar button').forEach(x => x.classList.toggle('on', !!b && x.dataset.c === b.cls));
 }
-const pt = e => { const d = cv.width / innerWidth; return [e.clientX * d, e.clientY * d]; };
+const scr = e => { const d = cv.width / innerWidth; return [e.clientX * d, e.clientY * d]; };
+const pt = e => { const [x, y] = scr(e); return editing ? [(x - vw.ox) / vw.s, (y - vw.oy) / vw.s] : [x, y]; };   // picture coordinates
+let vw = {s: 1, ox: 0, oy: 0};              // editor zoom
+const fingers = new Map(); let pinch = null;
+function clampView() {
+  const W = cv.width, H = cv.height;
+  vw.s = Math.max(1, Math.min(6, vw.s));
+  vw.ox = Math.min(0, Math.max(W - W * vw.s, vw.ox)); vw.oy = Math.min(0, Math.max(H - H * vw.s, vw.oy));
+}
+function pinchStart() {
+  const [a, b] = [...fingers.values()];
+  pinch = {d: Math.hypot(a[0] - b[0], a[1] - b[1]), m: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], v: {...vw}};
+  if (ed?.drag) { if (ed.drag.k === 'move') ed.drag.b.box = ed.drag.start; ed.drag = null; }   // a second finger means zoom, not edit
+}
+function pinchMove() {
+  const [a, b] = [...fingers.values()], dd = Math.hypot(a[0] - b[0], a[1] - b[1]), m = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+  const s = pinch.v.s * dd / (pinch.d || 1), fx = (pinch.m[0] - pinch.v.ox) / pinch.v.s, fy = (pinch.m[1] - pinch.v.oy) / pinch.v.s;
+  vw = {s, ox: m[0] - fx * s, oy: m[1] - fy * s}; clampView();
+}
 cv.addEventListener('pointerdown', e => {
-  const [px, py] = pt(e), d = cv.width / innerWidth, R = 26 * d;
+  const [px, py] = pt(e), d = cv.width / innerWidth, R = 26 * d / (editing ? vw.s : 1);
   if (setting) {
     const H = cv.height, dh = Math.abs(py - Math.min(HOOD * H, H - 3 * d)), dz = Math.abs(py - HY * H);
     setting.drag = dh < 40 * d && dh <= dz ? 'hood' : dz < 40 * d ? 'hy' : null; return;
   }
   if (!editing) { liveTap(px, py); return; }
-  cv.setPointerCapture?.(e.pointerId);
+  try { cv.setPointerCapture(e.pointerId); } catch (err) {}
+  fingers.set(e.pointerId, scr(e));
+  if (fingers.size >= 2) { pinchStart(); return; }
+  if (pinch) return;
   if (ed.sel) {
     const i = corners(ed.sel).findIndex(([x, y]) => Math.hypot(x - px, y - py) < R);
     if (i >= 0) { ed.drag = {k: 'corner', i, b: ed.sel}; return; }
   }
   const h = handles().find(h => Math.hypot(h.x - px, h.y - py) < R);
-  if (h) { ed.drag = {k: 'h', h: h.k}; select(null); return; }
+  if (h) { ed.drag = {k: 'h', h: h.k, start: OK.map(k => ed.path[k] || 0)}; select(null); return; }
   { // dragging the lower half of the path itself slides where it starts
     const p = ed.path, my = bez(p, 0.5)[1];
     if (py > my && !hitBox(ed.boxes, px, py)) { const [x] = bez(p, tAtY(p, py)); if (Math.abs(px - x) < halfAt(p, py)) { ed.drag = {k: 'h', h: 'b', dx: p.bx * cv.width - px}; select(null); return; } }
@@ -824,7 +858,8 @@ cv.addEventListener('pointermove', e => {
     if (setting.drag === 'hood') HOOD = Math.max(HY + 0.15, Math.min(1, y)); else HY = Math.max(0.2, Math.min(HOOD - 0.15, y));
     fitDef(); return;
   }
-  if (!editing || !ed?.drag) return;
+  if (editing && fingers.has(e.pointerId)) { fingers.set(e.pointerId, scr(e)); if (pinch && fingers.size >= 2) { pinchMove(); return; } }
+  if (!editing || !ed?.drag || pinch) return;
   const [px, py] = pt(e), g = ed.drag, W = cv.width, H = cv.height, p = ed.path;
   const cl = (v, a, b) => Math.max(a, Math.min(b, v));
   if (g.k === 'new') g.box = [Math.min(g.x, px), Math.min(g.y, py), Math.abs(px - g.x), Math.abs(py - g.y)];
@@ -835,18 +870,28 @@ cv.addEventListener('pointermove', e => {
     g.b.box = [Math.min(x1, x2), Math.min(y1, y2), Math.abs(x2 - x1), Math.abs(y2 - y1)];
   } else if (g.k === 'h') {
     if (g.h === 'b') p.bx = cl((px + g.dx) / W, 0.05, 0.95);
-    if (g.h === 'c') { p.cx = cl((2 * px - (p.bx * W + p.ex * W) / 2) / W, -0.5, 1.5); p.cy = cl((2 * py - (HOOD * H + p.ey * H) / 2) / H, HY - 0.2, 1.3); }
+    if (g.h[0] === 'o') {      // the dot you drag moves fully; its neighbours follow a bit, so the bend stays smooth
+      const i = +g.h[1] - 1, t = (i + 1) / 6, delta = (px - bez0(p, t)[0]) / W - g.start[i];
+      OK.forEach((k, j) => { const f = [1, 0.45, 0.15][Math.abs(j - i)] || 0; p[k] = cl(g.start[j] + delta * f, -0.5, 0.5); });
+    }
     if (g.h === 'e') { p.ex = cl(px / W, 0, 1); p.ey = cl(py / H, HY + 0.02, HOOD - 0.02); }
-    if (g.h === 'w') { const yb = Math.min(H - 120 * W / innerWidth, HOOD * H - 20 * W / innerWidth); p.w = cl((px - p.bx * W) / W * (H - HY * H) / (yb - HY * H), 0.04, 0.45); }
+    if (g.h === 'w') { const [x, y] = bez(p, 0.25); p.w = cl((px - x) / W * (H - HY * H) / Math.max(1, y - HY * H), 0.04, 0.45); }
   }
 });
-cv.addEventListener('pointerup', () => {
+function fingerUp(e) {
+  fingers.delete(e.pointerId);
+  if (pinch) { if (!fingers.size) pinch = null; return true; }   // finish the zoom before editing again
+  return false;
+}
+cv.addEventListener('pointercancel', e => { fingerUp(e); if (ed) ed.drag = null; });
+cv.addEventListener('pointerup', e => {
   if (setting) { setting.drag = null; return; }
+  if (fingerUp(e)) return;
   if (!editing || !ed?.drag) return;
   const g = ed.drag; ed.drag = null;
   if (g.k === 'new') {
     const d = cv.width / innerWidth;
-    if (g.box[2] > 16 * d && g.box[3] > 12 * d) { const b = {box: g.box, cls: 'car', orig: null}; ed.boxes.push(b); select(b); }
+    if (g.box[2] > 16 * d / vw.s && g.box[3] > 12 * d / vw.s) { const b = {box: g.box, cls: 'car', orig: null}; ed.boxes.push(b); select(b); }
   }
 });
 document.querySelectorAll('#lbar button').forEach(btn => btn.onclick = () => {
