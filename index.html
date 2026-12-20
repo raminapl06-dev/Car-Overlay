@@ -147,7 +147,7 @@ let crop = {sx: 0, sy: 0, sw: 1, sh: 1, scale: 1};
 
 // ---------- what it has learned ----------
 // ex: labeled crops {c: car|truck|bus|neg, v, u: 1 if from you}; paths: {v: whole-frame vector, p: path}
-const NORULES = () => ({gaps: [], blk: [], pass: [], free: [], base: [], lane: []});
+const NORULES = () => ({gaps: [], blk: [], pass: [], free: [], base: [], lane: [], lane2: []});
 let mem = {ex: [], paths: [], rules: NORULES(), fx: FX};
 const enc = v => { let s = ''; for (const x of v) s += String.fromCharCode(Math.max(-127, Math.min(127, Math.round(x * 508))) & 255); return btoa(s); };
 const dec = s => { const b = atob(s), a = new Float32Array(b.length); for (let i = 0; i < b.length; i++) a[i] = ((b.charCodeAt(i) << 24) >> 24); return norm(a); };
@@ -606,9 +606,9 @@ function drawPath(p, tEnd) {
     L.push([x - hw, y]); R.push([x + hw, y]);
   }
   const e = L[L.length - 1][1], g = ctx.createLinearGradient(0, cv.height, 0, e);
-  g.addColorStop(0, 'rgba(47,123,255,.55)'); g.addColorStop(1, 'rgba(47,123,255,.15)');
+  g.addColorStop(0, 'rgba(47,123,255,.6)'); g.addColorStop(1, 'rgba(47,123,255,.25)');
   ctx.beginPath(); L.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)); R.reverse().forEach(([x, y]) => ctx.lineTo(x, y)); ctx.closePath();
-  ctx.fillStyle = g; ctx.fill(); ctx.strokeStyle = 'rgba(120,175,255,.95)'; ctx.lineWidth = 2.5 * d; ctx.stroke();
+  ctx.fillStyle = g; ctx.fill(); ctx.strokeStyle = 'rgba(120,175,255,.95)'; ctx.lineWidth = 4 * d; ctx.stroke();
 }
 
 // ---------- lane markings ----------
@@ -621,16 +621,18 @@ let lanes = null, HZ = null;              // HZ: horizon height found from the l
 const LANEKEY = 'caroverlay.lane';
 let laneRatio = 2.7, laneVx = 0.5, lastLaneSave = 0;
 try { const l = JSON.parse(localStorage.getItem(LANEKEY) || 'null'); if (l) { laneRatio = l.ratio; laneVx = l.vx; HZ = l.hz; } } catch (e) {}
+let laneTick = 0;
 const laneHZ = () => HZ ?? Math.min(0.75, HY + 0.06);   // where to look for the horizon
 function laneEvidence(img, y0, y1, vy) {
   const w = img.width, d = img.data, E = new Float32Array(w * img.height), g = new Float32Array(w), sat = new Float32Array(w);
   for (let y = Math.max(0, y0); y <= y1; y++) {
-    const o = y * w * 4;
-    for (let x = 0; x < w; x++) { const i = o + x * 4, r = d[i], G = d[i + 1], B = d[i + 2]; g[x] = 0.3 * r + 0.59 * G + 0.11 * B + Math.max(0, (r + G) / 2 - B) * 0.8; sat[x] = Math.max(r, G, B) - Math.min(r, G, B); }
+    const o = y * w * 4; let m = 0;
+    for (let x = 0; x < w; x++) { const i = o + x * 4, r = d[i], G = d[i + 1], B = d[i + 2]; g[x] = 0.3 * r + 0.59 * G + 0.11 * B + Math.max(0, (r + G) / 2 - B) * 0.8; sat[x] = Math.max(r, G, B) - Math.min(r, G, B); m += g[x]; }
+    const EG = Math.max(1, Math.min(1.6, 120 / (m / w + 1)));   // dim light: paint has less contrast, so count it more
     const k = Math.max(2, Math.round(w * 0.022 * Math.max(0, (y - vy) / Math.max(1, y1 - vy))) + 1);
     for (let x = k; x < w - k; x++) {
       const a = g[x - k], b = g[x + k], v = g[x];
-      const e = Math.max(v - Math.max(a, b), (Math.min(a, b) - v) * 0.9);
+      const e = Math.max(v - Math.max(a, b), (Math.min(a, b) - v) * 0.9) * EG;
       if (e < 4 || sat[x - k] > 55 || sat[x + k] > 55) continue;          // paint sits on grey road
       E[y * w + x] = Math.min(1, (e - 3) / 22);
     }
@@ -667,7 +669,8 @@ function bestPair(E, M, w, L, pv, step) {
   const PL = profile(E, M, w, L, lo[0], lo[1], st, step), PR = profile(E, M, w, L, hi[0], hi[1], st, step);
   let best = null;
   const cons = (xl, xr) => -0.5 * Math.abs(Math.log((xr - xl) / W0)) - (pv ? (Math.abs(xl - pv.xl) + Math.abs(xr - pv.xr)) / w * 0.8 : 0);
-  for (const l of PL) for (const r of PR) { const J = l.s + r.s + cons(l.x, r.x); if (!best || J > best.J) best = {J, xl: l.x, xr: r.x, sl: l.s, sr: r.s}; }
+  for (const l of PL) for (const r of PR) { if ((r.x - l.x) / W0 < 0.6 || (r.x - l.x) / W0 > 1.6) continue;   // one lane, never the whole highway
+    const J = l.s + r.s + cons(l.x, r.x); if (!best || J > best.J) best = {J, xl: l.x, xr: r.x, sl: l.s, sr: r.s}; }
   for (const l of PL) { const xr = l.x + W0, J = l.s + 0.06 + cons(l.x, xr) - 0.1; if (!best || J > best.J) best = {J, xl: l.x, xr, sl: l.s, sr: 0}; }
   for (const r of PR) { const xl = r.x - W0, J = r.s + 0.06 + cons(xl, r.x) - 0.1; if (!best || J > best.J) best = {J, xl, xr: r.x, sl: 0, sr: r.s}; }
   return best;
@@ -685,9 +688,9 @@ function findLanes(img, boxes, prev) {
     let best = null;
     for (let iy = 0; iy < nY; iy++) for (let ix = 0; ix < nX; ix++) {
       const vy = vyC - vyR + 2 * vyR * (nY > 1 ? iy / (nY - 1) : 0.5), vx = vxC - vxR + 2 * vxR * (nX > 1 ? ix / (nX - 1) : 0.5);
-      if (yb - vy < 0.2 * h) continue;
+      if (yb - vy < 0.2 * h || vy < 0.25 * h || vy > 0.85 * h) continue;   // the horizon is never in the sky or on the hood
       const L = {vx, vy, yb, c: pv ? pv.c : 0, nMin: (yb - vyC) * 0.88 / step * 0.7}, r = bestPair(E, M, w, L, pv, step);
-      if (r) r.J -= 1.2 * Math.abs(vy - vyC) / h + 0.4 * Math.abs(vx - vxC) / w;   // the horizon and straight-ahead don't jump around
+      if (r) r.J -= 1.2 * Math.abs(vy - vyC) / h + 0.4 * Math.abs(vx - vxC) / w + (HZ != null ? 0.2 * Math.abs(vy - HZ * h) / h + 0.3 * Math.abs(vx - laneVx * w) / w : 0);   // anchored to where this phone's horizon usually is, so it can't drift   // the horizon and straight-ahead don't jump around
       if (r && (!best || r.J > best.J)) best = {...r, vx, vy};
     }
     if (!best) return null;
@@ -702,15 +705,23 @@ function findLanes(img, boxes, prev) {
   };
   let r = null;
   if (pv) r = run(pv.vy, 0.03 * h, pv.vx, 0.05 * w, 5, 7, 1);
+  if (pv && r && ++laneTick % 10 === 0) {        // every so often look again from scratch, in case tracking settled on the wrong thing
+    const keep = pv; pv = null; const g = run(laneHZ() * h, 0.06 * h, w * laneVx, 0.2 * w, 7, 9, 2); pv = keep;
+    if (g && g.J > r.J + 0.12) { r = g; pv = null; }
+  }
   if (!r || Math.max(r.sl, r.sr) < 0.15) { pv = null; r = run(laneHZ() * h, (HZ == null ? 0.12 : 0.06) * h, w * laneVx, 0.2 * w, 9, 11, 2); }
   const q = s => Math.max(0, Math.min(1, (s - 0.12) / 0.18));
   const conf = r ? (r.sl && r.sr ? Math.min(q(r.sl), q(r.sr)) : 0.5 * q(r.sl || r.sr)) : 0;
   if (!r || conf < 0.15) { if (prev && (prev.miss || 0) < 4) return {...prev, miss: (prev.miss || 0) + 1, conf: prev.conf * 0.7}; return null; }
   let out = {w, h, yb, vx: r.vx, vy: r.vy, xl: r.xl, xr: r.xr, c: r.c, sl: r.sl, sr: r.sr, conf, miss: 0};
-  if (prev && prev.w === w && prev.yb === yb && Math.abs(prev.xl - out.xl) < 0.15 * w && Math.abs(prev.xr - out.xr) < 0.15 * w) {
-    const f = 0.5; for (const k of ['vx', 'vy', 'xl', 'xr', 'c']) out[k] = prev[k] + (out[k] - prev[k]) * f;
+  if (prev && prev.w === w && prev.yb === yb) {
+    const near = (a, b) => Math.abs(a.xl - b.xl) < 0.12 * w && Math.abs(a.xr - b.xr) < 0.12 * w && Math.abs(a.vy - b.vy) < 0.06 * h;
+    if (near(prev, out)) { const f = 0.5; for (const k of ['vx', 'vy', 'xl', 'xr', 'c']) out[k] = prev[k] + (out[k] - prev[k]) * f; }
+    else if (!(prev.pend && near(prev.pend, out)) && (prev.miss || 0) < 4) {   // a sudden jump must show up twice in a row before the lines move
+      return {...prev, miss: (prev.miss || 0) + 1, conf: prev.conf * 0.8, pend: out};
+    }
   }
-  if (r.sl && r.sr && conf > 0.5) laneRatio += ((out.xr - out.xl) / (yb - out.vy) - laneRatio) * 0.05;   // learn this road's lane width
+  if (r.sl && r.sr && conf > 0.5) laneRatio = Math.max(1.8, Math.min(4, laneRatio + ((out.xr - out.xl) / (yb - out.vy) - laneRatio) * 0.05));   // learn this road's lane width
   if (conf > 0.8 && r.sl > 0.25 && r.sr > 0.25) {   // remember where this phone's horizon and straight-ahead are, across visits
     HZ = HZ == null ? out.vy / h : HZ + (out.vy / h - HZ) * 0.03; laneVx += (out.vx / w - laneVx) * 0.03;
     const t = Date.now(); if (t - lastLaneSave > 5000) { lastLaneSave = t; try { localStorage.setItem(LANEKEY, JSON.stringify({ratio: laneRatio, vx: laneVx, hz: HZ})); } catch (e) {} }
@@ -721,12 +732,12 @@ function laneAtY(y, La) {           // lane centre and half width at height y (s
   const xl = laneX(La, La.xl, y), xr = laneX(La, La.xr, y);
   return [(xl + xr) / 2, Math.max(1, (xr - xl) / 2)];
 }
-function laneRule() { const R = mem.rules.lane || []; return {off: recent(R, x => x.off) ?? 0, wr: recent(R, x => x.wr) ?? 0.7}; }
+function laneRule() { const R = mem.rules.lane2 || []; return {off: recent(R, x => x.off) ?? 0, wr: recent(R, x => x.wr) ?? 0.92}; }
 // The learned path, pulled into the lane: centre, bends and width follow the paint; how far it goes stays yours.
 function lanePath(p, La = lanes) {
   if (!La || !La.conf) return p;
   const W = cv.width, H = cv.height, k = W / La.w, {off, wr} = laneRule(), hz = La.vy / La.h;
-  const eY = Math.max(p.ey, hz + 0.03), y0 = HOOD * H, y1 = eY * H;
+  const eY = hz + 0.04, y0 = HOOD * H, y1 = eY * H;
   const X = t => { const [c, hw] = laneAtY((y0 + (y1 - y0) * t) / k, La); return (c + off * 2 * hw) * k; };
   const q = {...p, ey: eY, cy: (HOOD + eY) / 2}, x0 = X(0), x1 = X(1);
   q.bx = x0 / W; q.ex = x1 / W; q.cx = (2 * X(0.5) - (x0 + x1) / 2) / W;
@@ -742,6 +753,12 @@ function laneLearn(path, La) {       // where you put the path inside the lane, 
   const W = cv.width, H = cv.height, k = W / La.w, y0 = HOOD * H, hz = La.vy / La.h, [c, hw] = laneAtY(y0 / k, La);
   const half = path.w * W * (y0 - hz * H) / (H - hz * H) / k;
   return {off: Math.max(-0.4, Math.min(0.4, (path.bx * W / k - c) / (2 * hw))), wr: Math.max(0.2, Math.min(1.3, half / hw))};
+}
+let laneShow = null, pathShow = null;
+function smoothShow(o, n) {             // glide the drawn lines between detections instead of hopping
+  if (!n) return null;
+  if (!o || o.w !== n.w || o.yb !== n.yb) return {...n};
+  const q = {...n}; for (const k of ['vx', 'vy', 'xl', 'xr', 'c']) q[k] = o[k] + (n[k] - o[k]) * 0.25; return q;
 }
 function drawLanes(La, lw) {
   if (!La) return;
@@ -787,9 +804,10 @@ function loop() {
   if (!busy && !(mode === 'image' && image.done) && grab()) { detect(); if (mode === 'image') image.done = true; }
   if (mode === 'image') { if (!image?.naturalWidth) return; ctx.drawImage(image, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, cv.width, cv.height); }
   else ctx.clearRect(0, 0, cv.width, cv.height);
-  if (showPath) { drawLanes(lanes, 3 * cv.width / innerWidth); pathT += (blockT(path) - pathT) * 0.35; drawPath(path, pathT); } else blocker = null;
+  if (showPath) { laneShow = smoothShow(laneShow, lanes); drawLanes(laneShow, 3 * cv.width / innerWidth); pathShow = pathShow ? Object.fromEntries(Object.keys(path).map(k => [k, pathShow[k] + (path[k] - pathShow[k]) * 0.25])) : {...path};
+    pathT += (blockT(pathShow) - pathT) * 0.35; drawPath(pathShow, pathT); } else blocker = null;
   drawBoxes();
-  if (showPath) drawAhead(path, pathT);
+  if (showPath) drawAhead(pathShow || path, pathT);
   if (setting) drawLines();
   const n = dets.filter(t => !t.miss).length;
   if (n !== lastCount) { lastCount = n; $('count').innerHTML = `<b>${n}</b> detected`; }
@@ -918,7 +936,7 @@ function stopHold() {
 }
 function editLive() {
   const f = screenFrame(); if (!f) return;
-  openEditor(f, dets.filter(o => !o.miss), cutPath(path, pathT), lanes && JSON.parse(JSON.stringify(lanes)));
+  openEditor(f, dets.filter(o => !o.miss), cutPath(pathShow || path, pathT), lanes && JSON.parse(JSON.stringify(lanes)));
 }
 const small = document.createElement('canvas');
 function smallOf(frame) { small.width = src.width; small.height = src.height; small.getContext('2d').drawImage(frame, 0, 0, small.width, small.height); return small; }
@@ -1115,7 +1133,7 @@ $('save').onclick = async () => {
     const n = items.length;
     const R = mem.rules, st = edStop(ed), H = cv.height, ey = ed.path.ey * H;
     R.base.push({bx: ed.path.bx, w: ed.path.w});
-    { const ll = laneLearn(ed.path, ed.lanes); if (ll) (R.lane = R.lane || []).push(ll); }
+    { const ll = laneLearn(ed.path, ed.lanes); if (ll) (R.lane2 = R.lane2 || []).push(ll); }
     if (st) { R.gaps.push(Math.max(-0.3, Math.min(1.5, st.g))); R.blk.push(st.ov); }
     else { R.free.push({...ed.path}); mem.paths.push({v: vs[0], p: {...ed.path}}, {v: vsM[0], p: mirP(ed.path)}); }
     lastShots = await keepShots(items, st ? null : ed.path);
