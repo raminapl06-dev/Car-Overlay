@@ -53,7 +53,8 @@ ol li{margin:4px 0}
 .spin{width:44px;height:44px;border-radius:50%;border:4px solid #2a3b5f;border-top-color:var(--blue);margin:0 auto 14px;animation:r 1s linear infinite}
 @keyframes r{to{transform:rotate(1turn)}}
 @media (prefers-reduced-motion:reduce){.spin{animation:none}}
-#err{position:absolute;left:12px;right:12px;top:calc(env(safe-area-inset-top) + 120px);margin:0;display:none;font-size:13px;background:rgba(80,10,30,.85);color:#ffd0dc;border-radius:10px;padding:6px 10px;pointer-events:none}
+#err{position:absolute;left:12px;right:12px;top:calc(env(safe-area-inset-top) + 120px);margin:0;display:none;align-items:center;gap:8px;font-size:13px;background:rgba(80,10,30,.9);color:#ffd0dc;border-radius:10px;padding:4px 4px 4px 10px}
+#err span{flex:1}#errX{min-height:40px;width:40px;padding:0;font-size:24px;line-height:1;background:transparent;border:0;color:#fff}
 #toast{position:absolute;left:50%;transform:translateX(-50%);bottom:calc(env(safe-area-inset-bottom) + 136px);background:#111c33;border:1px solid #2a3b5f;border-radius:14px;padding:8px 8px 8px 14px;display:none;align-items:center;gap:10px;font-size:15px;max-width:92vw}
 #toast button{min-height:40px;padding:6px 12px;font-size:14px}
 #holdc{position:absolute;left:50%;top:40%;transform:translate(-50%,-50%);display:none;place-items:center;width:130px;height:130px;border-radius:50%;background:rgba(7,16,31,.8);border:3px solid #fff;pointer-events:none;text-align:center;line-height:1.1}
@@ -96,7 +97,7 @@ ol li{margin:4px 0}
 <section id="view">
  <video id="vid" playsinline webkit-playsinline muted loop preload="auto"></video>
  <canvas id="cv"></canvas>
- <p id="err"></p>
+ <div id="err"><span id="errTxt"></span><button id="errX" aria-label="Close">×</button></div>
  <div class="hud"><span class="pill" id="count"><b>0</b> vehicles</span><span class="r"><span class="pill" id="fps">– fps</span>
   <button id="snap" aria-label="Freeze frame to teach"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linejoin="round"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg></button></span></div>
  <div id="holdc"></div>
@@ -144,6 +145,7 @@ function load() {
   try { mem = fromJSON(JSON.parse(localStorage.getItem(KEY) || localStorage.getItem(OLDKEY) || 'null')); } catch (e) {}
 }
 function save() {
+  retrain();
   try { localStorage.setItem(KEY, JSON.stringify(toJSON())); } catch (e) { report('Could not save learning: storage full?'); }
   stats();
 }
@@ -161,8 +163,66 @@ function stats() {
     ? `Learned so far: ${u} box${u === 1 ? '' : 'es'} from you, ${a} saved automatically, ${mem.paths.length} path examples. ${ruleText()}`
     : 'Nothing learned yet.';
 }
-// Nearest-neighbour vote: your examples count 3x. Returns {c, sim} of the winning label.
+// A small classifier (softmax regression on the 256-number fingerprints) retrained in the background after
+// every save. It generalises from a handful of boxes much better than matching examples one by one.
+const CLS = ['car', 'truck', 'bus', 'neg'];
+let head = null, training = null, trainAgain = false;
+const worker = (() => { try { return new Worker(URL.createObjectURL(new Blob([`
+onmessage = e => {
+  const {X, y, w, n, D, K} = e.data, W = new Float32Array(D * K), b = new Float32Array(K);
+  const mW = new Float32Array(D * K), vW = new Float32Array(D * K), mb = new Float32Array(K), vb = new Float32Array(K);
+  const gW = new Float32Array(D * K), gb = new Float32Array(K), p = new Float32Array(K);
+  let wt = 0; for (let i = 0; i < n; i++) wt += w[i];
+  const lr = 0.05, l2 = 1e-3, b1 = 0.9, b2 = 0.999;
+  for (let it = 1; it <= 80; it++) {
+    gW.fill(0); gb.fill(0);
+    for (let i = 0; i < n; i++) {
+      const o = i * D; let mx = -1e9;
+      for (let k = 0; k < K; k++) { let z = b[k]; for (let d = 0; d < D; d++) z += X[o + d] * W[d * K + k]; p[k] = z; if (z > mx) mx = z; }
+      let s = 0; for (let k = 0; k < K; k++) { p[k] = Math.exp(p[k] - mx); s += p[k]; }
+      for (let k = 0; k < K; k++) { const g = w[i] * (p[k] / s - (k === y[i] ? 1 : 0)) / wt; gb[k] += g; for (let d = 0; d < D; d++) gW[d * K + k] += g * X[o + d]; }
+    }
+    for (let j = 0; j < D * K; j++) { const g = gW[j] + l2 * W[j]; mW[j] = b1 * mW[j] + (1 - b1) * g; vW[j] = b2 * vW[j] + (1 - b2) * g * g; W[j] -= lr * (mW[j] / (1 - b1 ** it)) / (Math.sqrt(vW[j] / (1 - b2 ** it)) + 1e-8); }
+    for (let k = 0; k < K; k++) { const g = gb[k]; mb[k] = b1 * mb[k] + (1 - b1) * g; vb[k] = b2 * vb[k] + (1 - b2) * g * g; b[k] -= lr * (mb[k] / (1 - b1 ** it)) / (Math.sqrt(vb[k] / (1 - b2 ** it)) + 1e-8); }
+  }
+  postMessage({W, b});
+};`], {type: 'text/javascript'}))); } catch (e) { return null; } })();
+function retrain() {
+  if (!worker) return Promise.resolve();
+  if (training) { trainAgain = true; return training; }
+  const ex = mem.ex, present = new Set(ex.filter(e => e.u).map(e => e.c));
+  if (present.size < 1 || new Set(ex.map(e => e.c)).size < 2) { head = null; return Promise.resolve(); }
+  const D = ex[0].v.length, K = CLS.length, n = ex.length, X = new Float32Array(n * D), y = new Int32Array(n), w = new Float32Array(n);
+  const count = {}; ex.forEach(e => count[e.c] = (count[e.c] || 0) + (e.u ? 4 : 1));
+  ex.forEach((e, i) => { X.set(e.v, i * D); y[i] = CLS.indexOf(e.c); w[i] = (e.u ? 4 : 1) / Math.sqrt(count[e.c]); });   // rare labels aren't drowned out
+  training = new Promise(res => {
+    worker.onmessage = m => { head = {W: m.data.W, b: m.data.b, D, K, known: new Set(ex.map(e => e.c))}; training = null; res();
+      if (trainAgain) { trainAgain = false; retrain(); } };
+    worker.postMessage({X, y, w, n, D, K}, [X.buffer, y.buffer, w.buffer]);
+  });
+  return training;
+}
+function headProbs(v) {
+  const {W, b, D, K} = head, z = new Float32Array(K); let mx = -1e9;
+  for (let k = 0; k < K; k++) { let s = b[k]; for (let d = 0; d < D; d++) s += v[d] * W[d * K + k]; z[k] = s; if (s > mx) mx = s; }
+  let t = 0; for (let k = 0; k < K; k++) { z[k] = Math.exp(z[k] - mx); t += z[k]; }
+  return z.map(x => x / t);
+}
+// Returns {c, sim}: the label to use and how sure it is. Uses the trained classifier when it exists, but only
+// for things that look at least somewhat like something you've labeled (so it doesn't guess on random objects).
 function classify(v) {
+  if (head && mem.ex.length) {
+    let near = 0; for (const e of mem.ex) { const c = cos(v, e.v); if (c > near) near = c; }
+    if (near > 0.72) {
+      const p = headProbs(v); let k = 0; for (let i = 1; i < p.length; i++) if (p[i] > p[k]) k = i;
+      if (head.known.has(CLS[k]) && p[k] > 0.6) return {c: CLS[k], sim: 0.8 + 0.2 * p[k]};
+      return {c: null, sim: 0};
+    }
+  }
+  return classifyKnn(v);
+}
+// Nearest-neighbour vote (fallback): your examples count 4x.
+function classifyKnn(v) {
   const near = mem.ex.map(e => ({e, s: cos(v, e.v)})).sort((a, b) => b.s - a.s).slice(0, 12);
   if (!near.length) return {c: null, sim: 0};
   const score = {}; let tot = 0;
@@ -247,6 +307,7 @@ function models() {
     status('Warming up…');
     const warm = document.createElement('canvas'); warm.width = 320; warm.height = 640; await det.detect(warm, 30, 0.15);
     status(`Ready (${tf.getBackend()})`);
+    if (/Model|library|Error/.test($('errTxt').textContent)) clearErr();   // an earlier hiccup that it recovered from
   })().catch(e => { loading = null; status('Model failed to load. Tap to retry.'); report('Model load: ' + (e.message || e)); throw e; });
   return loading;
 }
@@ -514,8 +575,9 @@ function smallOf(frame) { small.width = src.width; small.height = src.height; sm
 async function showFrame(i) {
   qi = i;
   if (i >= queue.length) { queue = []; return endEdit(); }
-  toast(i ? `Checking frame ${i + 1} with what it just learned…` : 'Checking frame 1…');
+  toast(i ? `Learning, then checking frame ${i + 1}…` : 'Checking frame 1…');
   try {
+    if (training) await training;
     const {out, fv} = await analyze(smallOf(queue[i]), true);
     const p = predictPath(fv), t = blockT(p, out);
     openEditor(queue[i], out, cutPath(p, t));
@@ -746,12 +808,14 @@ $('imp').onchange = async e => {
     fail(`Imported ${m.ex.length} boxes and ${m.paths.length} path examples.`);
   } catch (err) { fail('That file could not be imported.'); }
 };
-function report(t) { const e = $('err'); e.textContent = t; e.style.display = 'block'; fail(t); console.log(t); }
+function report(t) { $('errTxt').textContent = t; $('err').style.display = 'flex'; fail(t); console.log(t); }
+function clearErr() { $('err').style.display = 'none'; $('msg').style.display = 'none'; }
+$('errX').onclick = clearErr;
 addEventListener('error', e => report('Error: ' + e.message));
 addEventListener('unhandledrejection', e => report('Error: ' + (e.reason?.message || e.reason)));
 $('homeStatus').onclick = () => { if (!loading && !det) models().catch(() => {}); };
 try { navigator.serviceWorker?.register('sw.js'); } catch (e) {}
-load(); path = baseShape(); stats();
+load(); path = baseShape(); stats(); retrain();
 if (typeof tf === 'undefined' || typeof cocoSsd === 'undefined') report('The detection library did not load. Check your signal and reload.');
 else models().catch(() => {});
 }
