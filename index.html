@@ -132,11 +132,11 @@ const enc = v => { let s = ''; for (const x of v) s += String.fromCharCode(Math.
 const dec = s => { const b = atob(s), a = new Float32Array(b.length); for (let i = 0; i < b.length; i++) a[i] = ((b.charCodeAt(i) << 24) >> 24); return norm(a); };
 function fromJSON(raw) {
   const m = {ex: [], paths: [], rules: {...NORULES(), ...(raw?.rules || {})}};
-  if (raw?.ex) { m.ex = raw.ex.map(e => ({c: e.c, u: e.u ? 1 : 0, v: dec(e.v)})); m.paths = (raw.paths || []).map(p => ({v: dec(p.v), p: p.p})); }
+  if (raw?.ex) { m.ex = raw.ex.map(e => ({c: e.c, u: e.u ? 1 : 0, o: e.o ? 1 : 0, v: dec(e.v)})); m.paths = (raw.paths || []).map(p => ({v: dec(p.v), p: p.p})); }
   else if (raw) { (raw.pos || []).forEach(s => m.ex.push({c: 'car', u: 0, v: dec(s)})); (raw.neg || []).forEach(s => m.ex.push({c: 'neg', u: 1, v: dec(s)})); }
   return m;
 }
-function toJSON() { return {ex: mem.ex.map(e => ({c: e.c, u: e.u, v: enc(e.v)})), paths: mem.paths.map(p => ({v: enc(p.v), p: p.p})), rules: mem.rules}; }
+function toJSON() { return {ex: mem.ex.map(e => ({c: e.c, u: e.u, o: e.o, v: enc(e.v)})), paths: mem.paths.map(p => ({v: enc(p.v), p: p.p})), rules: mem.rules}; }
 function load() {
   try { mem = fromJSON(JSON.parse(localStorage.getItem(KEY) || localStorage.getItem(OLDKEY) || 'null')); } catch (e) {}
 }
@@ -146,25 +146,26 @@ function save() {
 }
 function cap() {
   const auto = mem.ex.filter(e => !e.u), mine = mem.ex.filter(e => e.u);
-  mem.ex = [...mine.slice(-600), ...auto.slice(-300)];
+  mem.ex = [...mine.slice(-1600), ...auto.slice(-400)];
   mem.paths = mem.paths.slice(-200);
   for (const k in mem.rules) mem.rules[k] = mem.rules[k].slice(-40);
 }
 function norm(a) { let s = 0; for (const x of a) s += x * x; s = Math.sqrt(s) || 1; for (let i = 0; i < a.length; i++) a[i] /= s; return a; }
 function cos(a, b) { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * b[i]; return s; }
 function stats() {
-  const u = mem.ex.filter(e => e.u).length, a = mem.ex.length - u;
+  const u = mem.ex.filter(e => e.u && e.o !== 0).length, a = mem.ex.filter(e => !e.u).length;
   $('stats').textContent = mem.ex.length || mem.paths.length || mem.rules.gaps.length
-    ? `Learned so far: ${u} boxes from you, ${a} saved automatically, ${mem.paths.length} path examples. ${ruleText()}`
+    ? `Learned so far: ${u} box${u === 1 ? '' : 'es'} from you, ${a} saved automatically, ${mem.paths.length} path examples. ${ruleText()}`
     : 'Nothing learned yet.';
 }
 // Nearest-neighbour vote: your examples count 3x. Returns {c, sim} of the winning label.
 function classify(v) {
-  const near = mem.ex.map(e => ({e, s: cos(v, e.v)})).sort((a, b) => b.s - a.s).slice(0, 7);
+  const near = mem.ex.map(e => ({e, s: cos(v, e.v)})).sort((a, b) => b.s - a.s).slice(0, 12);
   if (!near.length) return {c: null, sim: 0};
-  const score = {};
-  for (const {e, s} of near) if (s > 0.7) score[e.c] = (score[e.c] || 0) + (s - 0.7) * (e.u ? 3 : 1);
+  const score = {}; let tot = 0;
+  for (const {e, s} of near) if (s > 0.7) { const w = (s - 0.7) ** 2 * (e.u ? 4 : 1); score[e.c] = (score[e.c] || 0) + w; tot += w; }
   let c = null, b = 0; for (const k in score) if (score[k] > b) { b = score[k]; c = k; }
+  if (c && b < tot * 0.6) return {c: null, sim: 0};          // no clear winner: don't override the detector
   const sim = c ? Math.max(...near.filter(n => n.e.c === c).map(n => n.s)) : 0;
   return {c, sim};
 }
@@ -308,11 +309,11 @@ async function detect() {
       let cls = VEH.has(d.class) ? d.class : null;
       if (d.vec && mem.ex.length) {
         const r = classify(d.vec);
-        if (r.c === 'neg' && r.sim > 0.82) continue;                               // you said this isn't a vehicle
-        if (r.c && r.c !== 'neg' && r.sim > 0.84) { if (cls !== r.c) d.learned = true; cls = r.c; }
+        if (r.c === 'neg' && r.sim > 0.8) continue;                               // you said this isn't a vehicle
+        if (r.c && r.c !== 'neg' && r.sim > 0.8) { if (cls !== r.c) d.learned = true; cls = r.c; }
       }
       if (!cls) continue;
-      if (d.score < 0.5 && !d.learned && !(d.vec && classify(d.vec).sim > 0.86)) continue;
+      if (d.score < 0.5 && !d.learned && !(d.vec && classify(d.vec).sim > 0.84)) continue;
       d.cls = cls; out.push(d);
     }
     if (selfDue) {
@@ -333,9 +334,13 @@ function track(out) {
   for (const d of out) {
     let bi = -1, bv = 0.25;
     tracks.forEach((t, i) => { if (!used.has(i)) { const v = iou(t.target, d.box); if (v > bv) { bv = v; bi = i; } } });
-    const fields = {target: d.box, score: d.score, cls: d.cls, learned: d.learned, miss: 0};
-    if (bi >= 0) { const t = tracks[bi]; used.add(bi); Object.assign(t, fields); if (d.vec) t.vec = d.vec; }
-    else { tracks.push({box: d.box.slice(), vec: d.vec, ...fields}); used.add(tracks.length - 1); }
+    const fields = {target: d.box, score: d.score, learned: d.learned, miss: 0};
+    let t;
+    if (bi >= 0) { t = tracks[bi]; used.add(bi); Object.assign(t, fields); if (d.vec) t.vec = d.vec; }
+    else { t = {box: d.box.slice(), vec: d.vec, votes: {}, ...fields}; tracks.push(t); used.add(tracks.length - 1); }
+    for (const k in t.votes) t.votes[k] *= 0.6;                 // label = recent majority, so it doesn't flicker
+    t.votes[d.cls] = (t.votes[d.cls] || 0) + 1;
+    t.cls = Object.keys(t.votes).reduce((a, b) => t.votes[a] >= t.votes[b] ? a : b);
   }
   tracks.forEach((t, i) => { if (!used.has(i)) t.miss++; });
   tracks = tracks.filter(t => t.miss < 3);
@@ -562,17 +567,26 @@ $('save').onclick = async () => {
   if (!ed) return;
   $('save').disabled = true;
   try {
-    const all = [...ed.boxes.map(b => b.box), ...ed.removed.map(b => b.was), null];
     const small = document.createElement('canvas'); small.width = src.width; small.height = src.height;
     small.getContext('2d').drawImage(fz, 0, 0, small.width, small.height);   // same scale as live frames
-    const vs = await embed(small, all);
+    const flip = document.createElement('canvas'); flip.width = small.width; flip.height = small.height;
+    const fc = flip.getContext('2d'); fc.translate(flip.width, 0); fc.scale(-1, 1); fc.drawImage(small, 0, 0);
     const before = mem.ex.slice(), beforeP = mem.paths.slice(), beforeR = JSON.parse(JSON.stringify(mem.rules));
-    let n = 0;
-    ed.boxes.forEach((b, i) => { mem.ex.push({c: b.cls, u: 1, v: vs[i]}); n++; });
-    ed.removed.forEach((b, i) => { mem.ex.push({c: 'neg', u: 1, v: vs[ed.boxes.length + i]}); n++; });
-    // auto-saved examples that disagree with you go
-    const mine = mem.ex.filter(e => e.u);
-    mem.ex = mem.ex.filter(e => e.u || !mine.some(m => m.c !== e.c && cos(m.v, e.v) > 0.93));
+    // every box becomes 8 examples: as drawn, nudged, bigger, smaller, and mirrored
+    const W = cv.width, jit = b => { const [x, y, w, h] = b; return [b, [x - w * 0.08, y, w, h], [x + w * 0.08, y - h * 0.06, w, h], [x - w * 0.06, y - h * 0.06, w * 1.12, h * 1.12], [x + w * 0.05, y + h * 0.05, w * 0.9, h * 0.9]]; };
+    const mir = b => [W - b[0] - b[2], b[1], b[2], b[3]];
+    const items = [...ed.boxes.map(b => ({c: b.cls, box: b.box})), ...ed.removed.map(b => ({c: 'neg', box: b.was}))];
+    const fresh = [];
+    for (const it of items) {
+      const j = jit(it.box), a = await embed(small, j.slice(0, 4)), m = await embed(flip, [mir(j[0]), mir(j[1]), mir(j[2]), mir(j[4])]);
+      it.v = a[0];
+      [...a, ...m].forEach((v, k) => fresh.push({c: it.c, u: 1, o: k ? 0 : 1, v}));
+    }
+    const vs = await embed(small, [null]);
+    // a new decision replaces older ones that look the same (yours and automatic)
+    mem.ex = mem.ex.filter(e => !fresh.some(f => f.c !== e.c && cos(f.v, e.v) > (e.u ? 0.95 : 0.9)));
+    mem.ex.push(...fresh);
+    const n = items.length;
     const R = mem.rules, st = edStop(ed), H = cv.height, ey = ed.path.ey * H;
     R.base.push({bx: ed.path.bx, w: ed.path.w});
     if (st) { R.gaps.push(Math.max(-0.3, Math.min(1.5, st.g))); R.blk.push(st.ov); }
@@ -585,7 +599,8 @@ $('save').onclick = async () => {
     cap(); save(); lastUndo = before; lastUndoP = beforeP; lastUndoR = beforeR;
     path = st ? {...path, bx: ed.path.bx, w: ed.path.w} : {...ed.path};
     endEdit();
-    toast(st ? `Learned: stop ${Math.round(gap() * 100)}% of a car's height before cars covering ${Math.round(thr() * 100)}%+ of the path.` : `Learned ${n} box${n === 1 ? '' : 'es'} and your path shape.`);
+    const nb = n ? `${n} box${n === 1 ? '' : 'es'} (x8 views). ` : '';
+    toast(`Learned ${nb}` + (st ? `Path stops ${Math.round(gap() * 100)}% of a car's height before cars covering ${Math.round(thr() * 100)}%+ of it.` : 'Path shape saved.'));
   } catch (e) { report('Save: ' + (e.message || e)); }
   $('save').disabled = false;
 };
