@@ -141,23 +141,23 @@ function fitDef() { DEF.ey = HY + 0.08; DEF.cy = (HOOD + DEF.ey) / 2; }
 fitDef();               // default path (screen shares)
 let det = null, feat = null, stream = null, image = null, mode = null;
 let running = false, paused = false, busy = false, showPath = true, editing = false;
-let dets = [], tracks = [], lastT = 0, fpsS = 0, lastSelf = 0, lastSave = 0, lastUndo = null, wantVec = false;
+let dets = [], tracks = [], lastT = 0, fpsS = 0, lastSelf = 0, lastFar = 0, lastLane = 0, dirty = false, lastSave = 0, lastUndo = null, wantVec = false;
 let path = null, pathT = 1, frameVec = null, lastFrameVec = 0;
 let crop = {sx: 0, sy: 0, sw: 1, sh: 1, scale: 1};
 
 // ---------- what it has learned ----------
 // ex: labeled crops {c: car|truck|bus|neg, v, u: 1 if from you}; paths: {v: whole-frame vector, p: path}
-const NORULES = () => ({gaps: [], blk: [], pass: [], free: [], base: []});
+const NORULES = () => ({gaps: [], blk: [], pass: [], free: [], base: [], lane: []});
 let mem = {ex: [], paths: [], rules: NORULES(), fx: FX};
 const enc = v => { let s = ''; for (const x of v) s += String.fromCharCode(Math.max(-127, Math.min(127, Math.round(x * 508))) & 255); return btoa(s); };
 const dec = s => { const b = atob(s), a = new Float32Array(b.length); for (let i = 0; i < b.length; i++) a[i] = ((b.charCodeAt(i) << 24) >> 24); return norm(a); };
 function fromJSON(raw) {
   const m = {ex: [], paths: [], fx: raw?.fx || null, rules: {...NORULES(), ...(raw?.rules || {})}};
-  if (raw?.ex) { m.ex = raw.ex.map(e => ({c: e.c, u: e.u ? 1 : 0, o: e.o ? 1 : 0, v: dec(e.v)})); m.paths = (raw.paths || []).map(p => ({v: dec(p.v), p: p.p})); }
+  if (raw?.ex) { m.ex = raw.ex.map(e => ({c: e.c, u: e.u ? 1 : 0, o: e.o ? 1 : 0, v: dec(e.v)})); m.paths = (raw.paths || []).map(p => ({v: dec(p.v), p: p.p, a: p.a ? 1 : 0})); }
   else if (raw) { (raw.pos || []).forEach(s => m.ex.push({c: 'car', u: 0, v: dec(s)})); (raw.neg || []).forEach(s => m.ex.push({c: 'neg', u: 1, v: dec(s)})); }
   return m;
 }
-function toJSON() { return {ex: mem.ex.map(e => ({c: e.c, u: e.u, o: e.o, v: enc(e.v)})), paths: mem.paths.map(p => ({v: enc(p.v), p: p.p})), rules: mem.rules, fx: FX}; }
+function toJSON() { return {ex: mem.ex.map(e => ({c: e.c, u: e.u, o: e.o, v: enc(e.v)})), paths: mem.paths.map(p => ({v: enc(p.v), p: p.p, ...(p.a ? {a: 1} : {})})), rules: mem.rules, fx: FX}; }
 function load() {
   try {
     const cur = JSON.parse(localStorage.getItem(KEY) || 'null');
@@ -185,7 +185,7 @@ function cos(a, b) { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * b
 function stats() {
   const u = mem.ex.filter(e => e.u && e.o !== 0).length, a = mem.ex.filter(e => !e.u).length;
   $('stats').textContent = mem.ex.length || mem.paths.length || mem.rules.gaps.length
-    ? `Learned so far: ${u} box${u === 1 ? '' : 'es'} from you, ${a} saved automatically, ${mem.paths.length} path examples. ${ruleText()}`
+    ? `Learned so far: ${u} box${u === 1 ? '' : 'es'} from you, ${a} learned on its own, ${mem.paths.filter(p => !p.a).length} paths from you, ${mem.paths.filter(p => p.a).length} lane paths learned on its own. ${ruleText()}`
     : 'Nothing learned yet.';
 }
 // A small classifier (softmax regression on the 256-number fingerprints) retrained in the background after
@@ -463,7 +463,7 @@ async function analyze(canvas, wantEmb) {
   raw.forEach(d => { d.box = d.bbox.map(v => v * k); });
   // strong vehicles first, then faint guesses of any kind that your examples might rescue
   const strong = raw.filter(d => VEH.has(d.class) && d.score >= 0.5);
-  const faint = raw.filter(d => !(VEH.has(d.class) && d.score >= 0.5) && d.score >= 0.15 && d.bbox[2] * d.bbox[3] > 60);
+  const faint = raw.filter(d => !(VEH.has(d.class) && d.score >= 0.5) && d.score >= 0.15 && d.bbox[2] * d.bbox[3] > 40);
   const hasMine = mem.ex.some(e => e.u);
   const c = [...strong, ...(hasMine ? faint : faint.filter(d => VEH.has(d.class)))].slice(0, 7);
   let fv = null;
@@ -483,23 +483,41 @@ async function analyze(canvas, wantEmb) {
     if (d.score < 0.5 && !d.learned && !(d.vec && classify(d.vec).sim > 0.84)) continue;
     d.cls = cls; out.push(d);
   }
-  return {out, fv};
+  return {out, fv, cand: c};
 }
 async function detect() {
   busy = true;
   try {
     const now = performance.now(), selfDue = now - lastSelf > 1500, frameDue = mem.paths.length && now - lastFrameVec > 400;
-    const {out, fv} = await analyze(src, !!feat && (mem.ex.length || wantVec || selfDue || frameDue));
+    const laneDue = lanes?.conf === 1 && now - lastLane > 3000;
+    const {out, fv, cand} = await analyze(src, !!feat && (mem.ex.length || wantVec || selfDue || frameDue || laneDue));
+    try { lanes = findLanes(sctx.getImageData(0, 0, src.width, src.height), out, lanes); } catch (e) { lanes = null; }
     if (fv) { frameVec = fv; lastFrameVec = now; wantVec = false; }
-    if (selfDue) {
+    // ---- learning on its own while the app is open (your frozen-frame teaching always counts more) ----
+    if (selfDue) {         // a clear, confident detection: keep it as an example
       const top = out.filter(d => d.score > 0.8 && d.vec && !d.learned).sort((a, b) => b.score - a.score)[0];
-      if (top && !mem.ex.some(e => cos(e.v, top.vec) > 0.97)) {
-        mem.ex.push({c: top.cls, u: 0, v: top.vec}); cap(); lastSelf = now;
-        if (now - lastSave > 10000) { lastSave = now; save(); }
-      }
+      if (top && !mem.ex.some(e => cos(e.v, top.vec) > 0.97)) { mem.ex.push({c: top.cls, u: 0, v: top.vec}); lastSelf = now; dirty = true; }
+    }
+    // a faint guess right where a car you've been seeing clearly is now (it's pulling away): that's still the car,
+    // so keep showing it and learn what it looks like when small and far
+    for (const d of cand) {
+      if (out.includes(d) || !d.vec) continue;
+      const t = tracks.find(t => (t.sure || 0) >= 3 && !t.miss && iou(t.target, d.box) > 0.3 && !out.some(o => iou(o.box, d.box) > 0.3));
+      if (!t) continue;
+      d.cls = t.cls; d.learned = true; d.score = Math.max(d.score, t.score * 0.8); out.push(d);
+      if (now - lastFar > 1000 && !mem.ex.some(e => cos(e.v, d.vec) > 0.97)) { mem.ex.push({c: t.cls, u: 0, v: d.vec}); lastFar = now; dirty = true; }
     }
     track(out);
-    if (!editing) { const p = predictPath(frameVec); for (const k in DEF) path[k] += (p[k] - path[k]) * 0.5; }
+    if (!editing) { const p = lanePath(predictPath(frameVec)); for (const k in DEF) path[k] += (p[k] - path[k]) * 0.5; }
+    // clear lane lines on both sides: remember how the path runs on this kind of road, for when the paint is worn
+    if (laneDue && fv && lanes?.conf === 1 && !blocker) {
+      const p = lanePath(predictPath(fv)), auto = mem.paths.filter(x => x.a);
+      if (!auto.some(x => cos(x.v, fv) > 0.985)) {
+        mem.paths.push({v: fv, p, a: 1}); lastLane = now; dirty = true;
+        if (auto.length >= 120) mem.paths.splice(mem.paths.indexOf(auto[0]), 1);
+      } else lastLane = now - 2000;
+    }
+    if (dirty && now - lastSave > 10000) { lastSave = now; dirty = false; cap(); save(); }
   } catch (e) { report('Detect: ' + (e.message || e)); }
   const t = performance.now(); if (lastT) fpsS = fpsS * 0.8 + 200 / (t - lastT); lastT = t;
   busy = false;
@@ -515,6 +533,7 @@ function track(out) {
     else { t = {box: d.box.slice(), vec: d.vec, votes: {}, ...fields}; tracks.push(t); used.add(tracks.length - 1); }
     for (const k in t.votes) t.votes[k] *= 0.6;                 // label = recent majority, so it doesn't flicker
     t.votes[d.cls] = (t.votes[d.cls] || 0) + 1;
+    if (d.score >= 0.7 && !d.learned) t.sure = (t.sure || 0) + 1;
     t.cls = Object.keys(t.votes).reduce((a, b) => t.votes[a] >= t.votes[b] ? a : b);
   }
   tracks.forEach((t, i) => { if (!used.has(i)) t.miss++; });
@@ -588,6 +607,138 @@ function drawPath(p, tEnd) {
   ctx.fillStyle = g; ctx.fill(); ctx.strokeStyle = 'rgba(120,175,255,.95)'; ctx.lineWidth = 2.5 * d; ctx.stroke();
 }
 
+// ---------- lane markings ----------
+// Finds painted lane lines (white or yellow) in the small frame: thin stripes brighter than the road on both sides.
+// Stripes near the car are voted into straight lines, then each line is bent to follow its paint further up.
+// The blue path is centred in the lane between the two lines; how you place it inside the lane is learned from your saves.
+let lanes = null;
+const LW0 = 0.9;                                   // lane width at the hood, share of the frame, until both lines are seen
+function solve3(M, v) {
+  const D = m => m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+  const d = D(M); if (Math.abs(d) < 1e-9) return null;
+  return [0, 1, 2].map(c => D(M.map((r, i) => r.map((x, j) => j === c ? v[i] : x))) / d);
+}
+function lineX(l, s) { const t = Math.min(s, l.top); return l.a + l.b * t + l.c * t * t + (s - t) * (l.b + 2 * l.c * t); }
+function refine(c, P, w) {            // fit x = a + b·s + c·s² to the paint along a line, reaching further up each round
+  let a = c.xb, b = c.xt - c.xb, q = 0, top = 0, n = 0, rows;
+  for (const sMax of [0.7, 0.85, 1.01]) {
+    const S = new Float64Array(5), T = new Float64Array(3); n = 0; top = 0; rows = new Uint8Array(51);
+    for (let i = 0; i < P.length; i += 3) {
+      const x = P[i], s = P[i + 1]; if (s > sMax) continue;
+      if (Math.abs(x - (a + b * s + q * s * s)) > w * (0.015 + 0.03 * (1 - s))) continue;
+      let p = P[i + 2]; for (let k = 0; k < 5; k++) { S[k] += p; if (k < 3) T[k] += p * x; p *= s; }
+      n++; if (s > top) top = s; rows[Math.round(s * 50)] = 1;
+    }
+    if (n < 10) return null;
+    const r = top > 0.4 ? solve3([[S[0], S[1], S[2]], [S[1], S[2], S[3]], [S[2], S[3], S[4]]], [...T]) : null;
+    if (r && Math.abs(r[2]) < 0.6 * w) [a, b, q] = r;
+    else { const dt = S[0] * S[2] - S[1] * S[1]; if (Math.abs(dt) > 1e-9) { a = (T[0] * S[2] - T[1] * S[1]) / dt; b = (S[0] * T[1] - S[1] * T[0]) / dt; q = 0; } }
+  }
+  const cover = rows.reduce((x, y) => x + y, 0) / (top * 50 + 1);   // paint must show up along the line, not in one spot
+  return cover < 0.22 ? null : {a, b, c: q, top, miss: 0, n};
+}
+function smoothLine(o, n, w) {
+  if (!n) return o && o.miss < 3 ? {...o, miss: o.miss + 1} : null;
+  if (!o || Math.abs(n.a - o.a) > 0.12 * w || Math.abs(n.a + n.b - o.a - o.b) > 0.12 * w) return n;
+  const f = 0.45; return {a: o.a + (n.a - o.a) * f, b: o.b + (n.b - o.b) * f, c: o.c + (n.c - o.c) * f, top: o.top + (n.top - o.top) * f, miss: 0, n: n.n};
+}
+function findLanes(img, boxes, prev) {
+  const w = img.width, h = img.height, yt = Math.round((HY + 0.03) * h), yb = Math.min(h - 2, Math.round(HOOD * h) - 2), span = yb - yt;
+  if (span < 24) return null;
+  if (prev && (prev.w !== w || prev.yb !== yb || prev.yt !== yt)) prev = null;
+  const d = img.data, step = span > 150 ? 2 : 1, P = [], g = new Float32Array(w), sat = new Float32Array(w), kb = w / cv.width;
+  const masks = boxes.filter(o => !o.miss && o.cls !== 'stop sign').map(o => { const b = o.target || o.box; return [b[0] * kb - 2, b[1] * kb, (b[0] + b[2]) * kb + 2, (b[1] + b[3]) * kb + 2]; });
+  let band = 0;
+  for (let y = yt; y <= yb; y += step) {
+    const s = (yb - y) / span, o = y * w * 4; let mean = 0;
+    for (let x = 0; x < w; x++) { const i = o + x * 4, r = d[i], G = d[i + 1], B = d[i + 2]; g[x] = 0.3 * r + 0.59 * G + 0.11 * B + Math.max(0, (r + G) / 2 - B) * 0.8; sat[x] = Math.max(r, G, B) - Math.min(r, G, B); mean += g[x]; }
+    mean /= w; if (s >= 0.08 && s <= 0.65) band++;
+    const k = Math.max(2, Math.round(w * 0.03 * (1 - s)) + 1), mk = masks.filter(m => y >= m[1] && y <= m[3]);
+    for (let x = k; x < w - k; x++) {
+      const v = g[x], t = v - Math.max(g[x - k], g[x + k]);
+      if (t < 16 || v < mean + 10 || sat[x - k] > 45 || sat[x + k] > 45) continue;   // paint sits on grey road
+      if (mk.length && mk.some(m => x >= m[0] && x <= m[2])) continue;
+      P.push(x, s, Math.min(t, 80));
+    }
+  }
+  // vote: every line is "x at the bottom" (xb) and "x near the horizon" (xt)
+  const NT = 48, NB = 72, t0 = -0.25 * w, t1 = 1.25 * w, b0 = -w, b1 = 2 * w, A = new Float32Array(NT * NB);
+  for (let i = 0; i < P.length; i += 3) {
+    const x = P[i], s = P[i + 1], wt = P[i + 2]; if (s < 0.08 || s > 0.65) continue;
+    for (let ti = 0; ti < NT; ti++) {
+      const xt = t0 + (t1 - t0) * (ti + 0.5) / NT, bi = Math.floor(((x - s * xt) / (1 - s) - b0) / (b1 - b0) * NB);
+      if (bi >= 0 && bi < NB) A[ti * NB + bi] += wt;
+    }
+  }
+  const cand = [], minV = band * 12;
+  for (let ti = 1; ti < NT - 1; ti++) for (let bi = 1; bi < NB - 1; bi++) {
+    const v = A[ti * NB + bi]; if (!v) continue;
+    let ok = true, sum = 0;
+    for (let a = -1; a <= 1 && ok; a++) for (let b = -1; b <= 1; b++) { const u = A[(ti + a) * NB + bi + b]; sum += u; if (u > v || (u === v && (a < 0 || (a === 0 && b < 0)))) { ok = false; break; } }
+    if (ok && sum >= minV) cand.push({xt: t0 + (t1 - t0) * (ti + 0.5) / NT, xb: b0 + (b1 - b0) * (bi + 0.5) / NB, v: sum});
+  }
+  const c0 = prev?.L && prev?.R ? (prev.L.a + prev.R.a) / 2 : baseShape().bx * w;
+  const sideOk = (c, L) => (L ? c.xb < c0 && c.xt - c.xb > 0.04 * w : c.xb > c0 && c.xb - c.xt > 0.04 * w) && c.xt > 0.1 * w && c.xt < 0.9 * w;
+  // both lane lines head for the same point near the horizon: take it from last frame, or from the strongest line
+  const best = cand.filter(c => sideOk(c, true) || sideOk(c, false)).sort((a, b) => b.v - a.v)[0];
+  const vp = prev?.L && prev?.R ? (prev.L.a + prev.L.b + prev.R.a + prev.R.b) / 2 : best?.xt;
+  const pick = side => {
+    const pl = prev?.[side], L = side === 'L';
+    const C = cand.filter(c => sideOk(c, L) && Math.abs(c.xt - vp) < 0.15 * w)
+      .map(c => ({...c, v: c.v * (pl ? 1 + 1.5 * Math.exp(-((c.xb - pl.a) ** 2 + (c.xt - pl.a - pl.b) ** 2) / (2 * (0.07 * w) ** 2)) : 1)}));
+    if (!C.length) return null;
+    const top = Math.max(...C.map(c => c.v));
+    for (const c of C.filter(c => c.v >= 0.4 * top).sort((a, b) => L ? b.xb - a.xb : a.xb - b.xb)) { const r = refine(c, P, w); if (r && Math.abs(r.a - c.xb) < 0.08 * w && Math.abs(r.a + r.b - c.xt) < 0.15 * w) return r; }
+    return null;
+  };
+  let L = pick('L'), R = pick('R');
+  if (L && R && (R.a - L.a < 0.3 * w || R.a - L.a > 3 * w || lineX(R, 0.6) < lineX(L, 0.6) + 0.05 * w)) { if (L.n >= R.n) R = null; else L = null; }
+  const out = {w, h, yb, yt, L: smoothLine(prev?.L, L, w), R: smoothLine(prev?.R, R, w), lw: prev?.lw || null};
+  if (out.L && out.R && !out.L.miss && !out.R.miss) out.lw = [out.R.a - out.L.a, out.R.b - out.L.b];
+  const cs = l => l ? 0.75 ** l.miss : 0;
+  out.conf = out.L && out.R ? Math.min(cs(out.L), cs(out.R)) : 0.55 * (cs(out.L) || cs(out.R));
+  return out.conf ? out : null;
+}
+function laneAt(s, La) {             // lane centre and half width at height s, in small-frame px
+  const {L, R, w} = La, lw = La.lw || [LW0 * w, -LW0 * w * 0.95], wid = Math.max(2, lw[0] + lw[1] * s);
+  if (L && R) { const xl = lineX(L, s), xr = lineX(R, s); return [(xl + xr) / 2, Math.max(1, (xr - xl) / 2)]; }
+  return L ? [lineX(L, s) + wid / 2, wid / 2] : [lineX(R, s) - wid / 2, wid / 2];
+}
+function laneRule() { const R = mem.rules.lane || []; return {off: recent(R, x => x.off) ?? 0, wr: recent(R, x => x.wr) ?? 0.7}; }
+// The learned path, pulled into the lane: centre, bends and width follow the paint; how far it goes stays yours.
+function lanePath(p, La = lanes) {
+  if (!La || !La.conf) return p;
+  const W = cv.width, H = cv.height, k = W / La.w, span = La.yb - La.yt, {off, wr} = laneRule();
+  const eY = Math.max(p.ey, HY + 0.02), y0 = HOOD * H, y1 = eY * H, sOf = y => (La.yb - y / k) / span;
+  const X = t => { const [c, hw] = laneAt(sOf(y0 + (y1 - y0) * t), La); return (c + off * 2 * hw) * k; };
+  const q = {...p, cy: (HOOD + eY) / 2}, x0 = X(0), x1 = X(1);
+  q.bx = x0 / W; q.ex = x1 / W; q.cx = (2 * X(0.5) - (x0 + x1) / 2) / W;
+  for (const key of OK) q[key] = 0;
+  OK.forEach((key, i) => { const t = (i + 1) / 6; q[key] = Math.max(-0.5, Math.min(0.5, (X(t) - bez0(q, t)[0]) / W)); });
+  q.w = Math.max(0.04, Math.min(0.45, wr * laneAt(sOf(y0), La)[1] * k / W * (H - HY * H) / Math.max(1, y0 - HY * H)));
+  const out = {...p};
+  for (const key of ['bx', 'cx', 'cy', 'ex', 'w', ...OK]) out[key] = p[key] + (q[key] - p[key]) * La.conf;
+  return out;
+}
+function laneLearn(path, La) {       // where you put the path inside the lane, from a save
+  if (!La || La.conf < 0.5) return null;
+  const W = cv.width, H = cv.height, k = W / La.w, y0 = HOOD * H, [c, hw] = laneAt((La.yb - y0 / k) / (La.yb - La.yt), La);
+  const half = path.w * W * (y0 - HY * H) / (H - HY * H) / k;
+  return {off: Math.max(-0.4, Math.min(0.4, (path.bx * W / k - c) / (2 * hw))), wr: Math.max(0.2, Math.min(1.3, half / hw))};
+}
+function drawLanes(La, lw) {
+  if (!La) return;
+  const k = cv.width / La.w, span = La.yb - La.yt, s0 = (La.yb - HOOD * cv.height / k) / span;
+  ctx.strokeStyle = '#7dffb0'; ctx.lineWidth = lw; ctx.setLineDash([]);
+  for (const l of [La.L, La.R]) {
+    if (!l) continue;
+    ctx.globalAlpha = 0.85 * 0.6 ** l.miss; ctx.beginPath();
+    for (let i = 0; i <= 24; i++) { const s = s0 + (l.top - s0) * i / 24, x = lineX(l, s) * k, y = (La.yb - s * span) * k; i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+}
+
 // ---------- drawing ----------
 function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect ? ctx.roundRect(x, y, w, h, r) : ctx.rect(x, y, w, h); }
 function label(x, y, t, col, d) {
@@ -620,7 +771,7 @@ function loop() {
   if (!busy && !(mode === 'image' && image.done) && grab()) { detect(); if (mode === 'image') image.done = true; }
   if (mode === 'image') { if (!image?.naturalWidth) return; ctx.drawImage(image, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, cv.width, cv.height); }
   else ctx.clearRect(0, 0, cv.width, cv.height);
-  if (showPath) { pathT += (blockT(path) - pathT) * 0.35; drawPath(path, pathT); } else blocker = null;
+  if (showPath) { drawLanes(lanes, 3 * cv.width / innerWidth); pathT += (blockT(path) - pathT) * 0.35; drawPath(path, pathT); } else blocker = null;
   drawBoxes();
   if (showPath) drawAhead(path, pathT);
   if (setting) drawLines();
@@ -703,11 +854,11 @@ function cutPath(p, t) {       // the same path, ending at t (so you edit what y
   q.ex += bend(p, t);
   return q;
 }
-function openEditor(frame, list, p) {
+function openEditor(frame, list, p, la) {
   fz.width = cv.width; fz.height = cv.height; fctx.drawImage(frame, 0, 0, fz.width, fz.height);
   vw = {s: 1, ox: 0, oy: 0}; pinch = null;
   ed = {boxes: list.map(o => ({box: (o.target || o.box).slice(), cls: o.cls, orig: o.cls, vec: o.vec, was: (o.target || o.box).slice()})),
-        removed: [], path: p, sel: null, drag: null};
+        removed: [], path: p, sel: null, drag: null, lanes: la || null};
   editing = true; vid.style.visibility = 'hidden'; if (!stream && mode === 'video') vid.pause();
   $('mbar').style.display = 'none'; $('lbar').style.display = 'none'; $('ebar').style.display = 'flex'; $('snap').style.display = 'none';
   $('skip').style.display = queue.length ? '' : 'none';
@@ -751,7 +902,7 @@ function stopHold() {
 }
 function editLive() {
   const f = screenFrame(); if (!f) return;
-  openEditor(f, dets.filter(o => !o.miss), cutPath(path, pathT));
+  openEditor(f, dets.filter(o => !o.miss), cutPath(path, pathT), lanes && JSON.parse(JSON.stringify(lanes)));
 }
 const small = document.createElement('canvas');
 function smallOf(frame) { small.width = src.width; small.height = src.height; small.getContext('2d').drawImage(frame, 0, 0, small.width, small.height); return small; }
@@ -761,9 +912,10 @@ async function showFrame(i) {
   toast(i ? `Learning, then checking frame ${i + 1}…` : 'Checking frame 1…');
   try {
     if (training) await training;
-    const {out, fv} = await analyze(smallOf(queue[i]), true);
-    const p = predictPath(fv), t = blockT(p, out);
-    openEditor(queue[i], out, cutPath(p, t));
+    const sm = smallOf(queue[i]), {out, fv} = await analyze(sm, true);
+    const la = findLanes(sm.getContext('2d').getImageData(0, 0, sm.width, sm.height), out, null);
+    const p = lanePath(predictPath(fv), la), t = blockT(p, out);
+    openEditor(queue[i], out, cutPath(p, t), la);
     $('toast').style.display = 'none';
   } catch (e) { report('Frame: ' + (e.message || e)); queue = []; endEdit(); }
 }
@@ -805,8 +957,9 @@ function drawEditor() {
   ctx.setTransform(vw.s, 0, 0, vw.s, vw.ox, vw.oy);
   ctx.drawImage(fz, 0, 0);
   ctx.fillStyle = 'rgba(0,0,0,.15)'; ctx.fillRect(0, 0, cv.width, cv.height);
-  drawPath(ed.path, 1);
   const z = d / vw.s;   // lines, labels and dots keep their on-screen size when zoomed in
+  drawLanes(ed.lanes, 2.5 * z);
+  drawPath(ed.path, 1);
   // path spine + handles
   ctx.setLineDash([6 * z, 6 * z]); ctx.strokeStyle = 'rgba(255,255,255,.6)'; ctx.lineWidth = 1.5 * z; ctx.beginPath();
   for (let i = 0; i <= 20; i++) { const [x, y] = bez(ed.path, i / 20); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); } ctx.stroke(); ctx.setLineDash([]);
@@ -919,7 +1072,7 @@ document.querySelectorAll('#lbar button').forEach(btn => btn.onclick = () => {
 });
 $('cancel').onclick = () => { queue = []; endEdit(); };
 $('skip').onclick = () => showFrame(qi + 1);
-$('resetPath').onclick = () => { if (ed) ed.path = baseShape(); };
+$('resetPath').onclick = () => { if (ed) ed.path = lanePath(baseShape(), ed.lanes); };
 $('save').onclick = async () => {
   if (!ed) return;
   $('save').disabled = true;
@@ -946,6 +1099,7 @@ $('save').onclick = async () => {
     const n = items.length;
     const R = mem.rules, st = edStop(ed), H = cv.height, ey = ed.path.ey * H;
     R.base.push({bx: ed.path.bx, w: ed.path.w});
+    { const ll = laneLearn(ed.path, ed.lanes); if (ll) (R.lane = R.lane || []).push(ll); }
     if (st) { R.gaps.push(Math.max(-0.3, Math.min(1.5, st.g))); R.blk.push(st.ov); }
     else { R.free.push({...ed.path}); mem.paths.push({v: vs[0], p: {...ed.path}}, {v: vsM[0], p: mirP(ed.path)}); }
     lastShots = await keepShots(items, st ? null : ed.path);
