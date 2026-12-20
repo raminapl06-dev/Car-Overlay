@@ -121,21 +121,22 @@ const DEF = {bx: 0.5, cx: 0.5, cy: 0.74, ex: 0.5, ey: 0.6, w: 0.2};             
 let det = null, feat = null, stream = null, image = null, mode = null;
 let running = false, paused = false, busy = false, showPath = true, editing = false;
 let dets = [], tracks = [], lastT = 0, fpsS = 0, lastSelf = 0, lastSave = 0, lastUndo = null, wantVec = false;
-let path = {...DEF}, pathT = 1, frameVec = null, lastFrameVec = 0;
+let path = null, pathT = 1, frameVec = null, lastFrameVec = 0;
 let crop = {sx: 0, sy: 0, sw: 1, sh: 1, scale: 1};
 
 // ---------- what it has learned ----------
 // ex: labeled crops {c: car|truck|bus|neg, v, u: 1 if from you}; paths: {v: whole-frame vector, p: path}
-let mem = {ex: [], paths: []};
+const NORULES = () => ({gaps: [], blk: [], pass: [], free: [], base: []});
+let mem = {ex: [], paths: [], rules: NORULES()};
 const enc = v => { let s = ''; for (const x of v) s += String.fromCharCode(Math.max(-127, Math.min(127, Math.round(x * 508))) & 255); return btoa(s); };
 const dec = s => { const b = atob(s), a = new Float32Array(b.length); for (let i = 0; i < b.length; i++) a[i] = ((b.charCodeAt(i) << 24) >> 24); return norm(a); };
 function fromJSON(raw) {
-  const m = {ex: [], paths: []};
+  const m = {ex: [], paths: [], rules: {...NORULES(), ...(raw?.rules || {})}};
   if (raw?.ex) { m.ex = raw.ex.map(e => ({c: e.c, u: e.u ? 1 : 0, v: dec(e.v)})); m.paths = (raw.paths || []).map(p => ({v: dec(p.v), p: p.p})); }
   else if (raw) { (raw.pos || []).forEach(s => m.ex.push({c: 'car', u: 0, v: dec(s)})); (raw.neg || []).forEach(s => m.ex.push({c: 'neg', u: 1, v: dec(s)})); }
   return m;
 }
-function toJSON() { return {ex: mem.ex.map(e => ({c: e.c, u: e.u, v: enc(e.v)})), paths: mem.paths.map(p => ({v: enc(p.v), p: p.p}))}; }
+function toJSON() { return {ex: mem.ex.map(e => ({c: e.c, u: e.u, v: enc(e.v)})), paths: mem.paths.map(p => ({v: enc(p.v), p: p.p})), rules: mem.rules}; }
 function load() {
   try { mem = fromJSON(JSON.parse(localStorage.getItem(KEY) || localStorage.getItem(OLDKEY) || 'null')); } catch (e) {}
 }
@@ -147,13 +148,14 @@ function cap() {
   const auto = mem.ex.filter(e => !e.u), mine = mem.ex.filter(e => e.u);
   mem.ex = [...mine.slice(-600), ...auto.slice(-300)];
   mem.paths = mem.paths.slice(-200);
+  for (const k in mem.rules) mem.rules[k] = mem.rules[k].slice(-40);
 }
 function norm(a) { let s = 0; for (const x of a) s += x * x; s = Math.sqrt(s) || 1; for (let i = 0; i < a.length; i++) a[i] /= s; return a; }
 function cos(a, b) { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * b[i]; return s; }
 function stats() {
   const u = mem.ex.filter(e => e.u).length, a = mem.ex.length - u;
-  $('stats').textContent = mem.ex.length || mem.paths.length
-    ? `Learned so far: ${u} boxes from you, ${a} saved automatically, ${mem.paths.length} path examples.`
+  $('stats').textContent = mem.ex.length || mem.paths.length || mem.rules.gaps.length
+    ? `Learned so far: ${u} boxes from you, ${a} saved automatically, ${mem.paths.length} path examples. ${ruleText()}`
     : 'Nothing learned yet.';
 }
 // Nearest-neighbour vote: your examples count 3x. Returns {c, sim} of the winning label.
@@ -166,15 +168,45 @@ function classify(v) {
   const sim = c ? Math.max(...near.filter(n => n.e.c === c).map(n => n.s)) : 0;
   return {c, sim};
 }
-// Path model: similarity-weighted blend of the paths you drew in scenes that look like this one.
+// ---------- path rules learned from your edits ----------
+// Newest examples count most (each older one counts 0.7x), so one save already moves things a lot.
+function recent(list, f) { let t = 0, w = 0; list.forEach((x, i) => { const k = 0.7 ** (list.length - 1 - i); t += k * f(x); w += k; }); return w ? t / w : null; }
+function gap() { const g = recent(mem.rules.gaps, x => x); return g == null ? 0.15 : g; }   // in car-heights before the car's bottom edge
+function thr() {                                                                              // overlap share that counts as "in front"
+  const B = mem.rules.blk, P = mem.rules.pass;
+  if (!B.length && !P.length) return 0.3;
+  if (!P.length) return Math.min(0.3, Math.min(...B) * 0.8);
+  if (!B.length) return Math.min(0.95, Math.max(...P) + 0.05);
+  // pick the cut that misclassifies the least, newest examples weighted most
+  const pts = [...B.map((v, i) => ({v, b: 1, k: 0.85 ** (B.length - 1 - i)})), ...P.map((v, i) => ({v, b: 0, k: 0.85 ** (P.length - 1 - i)}))].sort((a, b) => a.v - b.v);
+  let best = 0.3, err = Infinity;
+  for (let i = 0; i <= pts.length; i++) {
+    const cut = i === 0 ? pts[0].v - 0.02 : i === pts.length ? pts[i - 1].v + 0.02 : (pts[i - 1].v + pts[i].v) / 2;
+    const e = pts.reduce((s, p) => s + ((p.v >= cut) !== !!p.b ? p.k : 0), 0);
+    if (e < err) { err = e; best = cut; }
+  }
+  return Math.max(0.02, Math.min(0.95, best));
+}
+function baseShape() {         // your usual path when the road ahead is clear
+  const out = {...DEF}, F = mem.rules.free, B = mem.rules.base;
+  if (F.length) for (const k in DEF) out[k] = recent(F, x => x[k]);
+  if (B.length) { out.bx = recent(B, x => x.bx); out.w = recent(B, x => x.w); }
+  return out;
+}
+function ruleText() {
+  const R = mem.rules; if (!R.gaps.length && !R.free.length && !R.pass.length) return '';
+  return `Path: stops ${Math.round(gap() * 100)}% of a car's height before it, for cars covering at least ${Math.round(thr() * 100)}% of the path.`;
+}
+// Scene model: blend toward paths you drew in scenes that look like this one.
 function predictPath(v) {
-  if (!v || !mem.paths.length) return {...DEF};
+  const base = baseShape();
+  if (!v || !mem.paths.length) return base;
   const near = mem.paths.map(p => ({p: p.p, s: cos(v, p.v)})).sort((a, b) => b.s - a.s).slice(0, 5);
-  const top = near[0].s; if (top < 0.7) return {...DEF};
+  const top = near[0].s; if (top < 0.8) return base;
   const out = {}; let tw = 0;
-  for (const n of near) { const w = Math.exp((n.s - top) / 0.03); tw += w; for (const k in DEF) out[k] = (out[k] || 0) + w * n.p[k]; }
-  const conf = Math.min(1, (top - 0.7) / 0.15);
-  for (const k in DEF) out[k] = DEF[k] + (out[k] / tw - DEF[k]) * conf;
+  for (const n of near) { const w = Math.exp((n.s - top) / 0.02); tw += w; for (const k in DEF) out[k] = (out[k] || 0) + w * n.p[k]; }
+  const conf = Math.min(1, (top - 0.8) / 0.1);
+  for (const k in DEF) out[k] = base[k] + (out[k] / tw - base[k]) * conf;
   return out;
 }
 
@@ -291,7 +323,7 @@ async function detect() {
       }
     }
     track(out);
-    if (!editing) { const p = predictPath(frameVec); for (const k in DEF) path[k] += (p[k] - path[k]) * 0.3; }
+    if (!editing) { const p = predictPath(frameVec); for (const k in DEF) path[k] += (p[k] - path[k]) * 0.5; }
   } catch (e) { report('Detect: ' + (e.message || e)); }
   const t = performance.now(); if (lastT) fpsS = fpsS * 0.8 + 200 / (t - lastT); lastT = t;
   busy = false;
@@ -316,18 +348,25 @@ function bez(p, t) {
   return [u * u * a[0] + 2 * u * t * c[0] + t * t * e[0], u * u * a[1] + 2 * u * t * c[1] + t * t * e[1]];
 }
 function halfAt(p, y) { const H = cv.height, hy = HY * H; return p.w * cv.width * Math.max(0.06, (y - hy) / (H - hy)); }
-function blockT(p) {     // how far along the path before it reaches the car in front
-  let end = 1;
+function tAtY(p, y) {          // first point along the path that reaches height y
+  for (let i = 1; i <= 60; i++) { const t = i / 60; if (bez(p, t)[1] <= y) return t; }
+  return 1;
+}
+function overlap(p, box) {     // share of the path's width that a box covers, at the box's bottom edge
+  const [x, y, w, h] = box, by = y + h, [px] = bez(p, tAtY(p, by)), hw = halfAt(p, by);
+  return Math.max(0, Math.min(x + w, px + hw) - Math.max(x, px - hw)) / (2 * hw);
+}
+let blocker = null;
+function blockT(p) {           // where the path stops: your learned gap before the nearest car that counts as in front
+  let end = 1, who = null; const T = thr(), G = gap(), H = cv.height;
   for (const o of dets) {
     if (o.miss) continue;
-    const [x, y, w, h] = o.box, by = y + h;
-    for (let i = 1; i <= 40; i++) {
-      const t = i / 40, [px, py] = bez(p, t); if (py > by) continue;
-      const hw = halfAt(p, py), ov = Math.min(x + w, px + hw) - Math.max(x, px - hw);
-      if (ov > hw * 0.5) end = Math.min(end, t);
-      break;
-    }
+    const [, y, , h] = o.box, by = y + h;
+    if (by <= HY * H || overlap(p, o.box) < T) continue;
+    const t = tAtY(p, Math.min(H * 0.98, by + G * h));
+    if (t < end) { end = t; who = o; }
   }
+  blocker = who;
   return end;
 }
 function drawPath(p, tEnd) {
@@ -356,10 +395,10 @@ function drawBoxes() {
     for (let i = 0; i < 4; i++) o.box[i] += (o.target[i] - o.box[i]) * 0.35;
     ctx.globalAlpha = o.miss ? 0.5 : 1;
     const [x, y, w, h] = o.box, col = COL[o.cls];
-    ctx.lineWidth = 3 * d; ctx.strokeStyle = col; ctx.setLineDash(o.learned ? [8 * d, 6 * d] : []);
+    ctx.lineWidth = (o === blocker ? 5 : 3) * d; ctx.strokeStyle = col; ctx.setLineDash(o.learned ? [8 * d, 6 * d] : []);
     rr(x, y, w, h, 6 * d); ctx.stroke(); ctx.setLineDash([]);
     const m = (o.cls === 'car' ? 1.8 : 2.5) * f / w;
-    label(x, y, `${NAME[o.cls]} ${Math.round(o.score * 100)}%${isFinite(m) && m < 200 ? ` · ~${Math.round(m)} m` : ''}`, col, d);
+    label(x, y, `${o === blocker && showPath ? 'Ahead · ' : ''}${NAME[o.cls]} ${Math.round(o.score * 100)}%${isFinite(m) && m < 200 ? ` · ~${Math.round(m)} m` : ''}`, col, d);
   }
   ctx.globalAlpha = 1;
 }
@@ -373,7 +412,7 @@ function loop() {
   if (!busy && !(mode === 'image' && image.done) && grab()) { detect(); if (mode === 'image') image.done = true; }
   if (mode === 'image') { if (!image?.naturalWidth) return; ctx.drawImage(image, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, cv.width, cv.height); }
   else ctx.clearRect(0, 0, cv.width, cv.height);
-  if (showPath) { pathT += (blockT(path) - pathT) * 0.35; drawPath(path, pathT); }
+  if (showPath) { pathT += (blockT(path) - pathT) * 0.35; drawPath(path, pathT); } else blocker = null;
   drawBoxes();
   const n = dets.filter(t => !t.miss).length;
   if (n !== lastCount) { lastCount = n; $('count').innerHTML = `<b>${n}</b> ${n === 1 ? 'vehicle' : 'vehicles'}`; }
@@ -392,7 +431,7 @@ function liveTap(px, py) {
   const before = mem.ex.slice();
   mem.ex = mem.ex.filter(e => e.u || cos(e.v, hit.vec) <= 0.93);
   mem.ex.push({c: 'neg', u: 1, v: hit.vec}); cap();
-  lastUndo = before; save();
+  lastUndo = before; lastUndoP = lastUndoR = null; save();
   tracks = tracks.filter(o => o !== hit); dets = tracks;
   if (mode === 'image') image.done = false;
   toast('Got it. It will skip things like that.');
@@ -409,9 +448,11 @@ $('snap').onclick = () => {
   fctx.drawImage(el, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, fz.width, fz.height);
   ed = {boxes: dets.filter(o => !o.miss).map(o => ({box: o.target.slice(), cls: o.cls, orig: o.cls, vec: o.vec, was: o.target.slice()})),
         removed: [], path: {...path}, sel: null, drag: null};
+  if (pathT < 0.999) { const [x, y] = bez(path, pathT), [cx, cy] = bez(path, pathT / 2), [bx] = bez(path, 0);
+    ed.path.ex = x / cv.width; ed.path.ey = y / cv.height; ed.path.cx = (2 * cx - (bx + x) / 2) / cv.width; ed.path.cy = (2 * cy - (cv.height + y) / 2) / cv.height; }
   editing = true; vid.style.visibility = 'hidden'; if (!stream && mode === 'video') vid.pause();
   $('mbar').style.display = 'none'; $('ebar').style.display = 'flex'; $('snap').style.display = 'none';
-  hint('Drag on empty space to draw a box. Tap a box to label it. Drag the blue dots to shape the path.');
+  hint('Drag the top dot to set where the path stops, the middle dot to curve it, the light dot for width, or slide the path sideways. Drag on empty space to draw a box; tap a box to label it.');
 };
 function endEdit() {
   editing = false; ed = null; vid.style.visibility = '';
@@ -422,14 +463,25 @@ function endEdit() {
 }
 function handles() {
   const p = ed.path, W = cv.width, H = cv.height, yb = H - 120 * W / innerWidth;   // above the button bar
+  const [mx, my] = bez(p, 0.5);
   return [
-    {k: 'b', x: p.bx * W, y: yb},
-    {k: 'c', x: p.cx * W, y: p.cy * H},
+    {k: 'c', x: mx, y: my},
     {k: 'e', x: p.ex * W, y: p.ey * H},
     {k: 'w', x: p.bx * W + halfAt(p, yb), y: yb},
   ];
 }
 function corners(b) { const [x, y, w, h] = b.box; return [[x, y], [x + w, y], [x, y + h], [x + w, y + h]]; }
+// In a saved frame: the car your path ends at (end within ~1.5 car-heights below its bottom edge, and it overlaps the path)
+function edStop(e) {
+  const H = cv.height, ey = e.path.ey * H; let best = null, bd = Infinity;
+  for (const b of e.boxes) {
+    const [, y, , h] = b.box, by = y + h; if (by <= HY * H) continue;
+    const g = (ey - by) / h; if (g < -0.4 || g > 1.5) continue;
+    const ov = overlap(e.path, b.box); if (ov <= 0) continue;
+    if (Math.abs(g) < bd) { bd = Math.abs(g); best = {b, g, ov}; }
+  }
+  return best;
+}
 function drawEditor() {
   const d = cv.width / innerWidth;
   ctx.drawImage(fz, 0, 0);
@@ -442,10 +494,11 @@ function drawEditor() {
     ctx.beginPath(); ctx.arc(h.x, h.y, (h.k === 'w' ? 10 : 13) * d, 0, 7);
     ctx.fillStyle = h.k === 'w' ? '#9cc2ff' : '#2f7bff'; ctx.fill(); ctx.lineWidth = 3 * d; ctx.strokeStyle = '#fff'; ctx.stroke();
   }
+  const st = edStop(ed);
   for (const b of ed.boxes) {
-    const [x, y, w, h] = b.box, col = COL[b.cls], on = b === ed.sel;
-    ctx.lineWidth = (on ? 4 : 3) * d; ctx.strokeStyle = col; rr(x, y, w, h, 6 * d); ctx.stroke();
-    label(x, y, NAME[b.cls] + (!b.orig ? ' (new)' : b.orig !== b.cls ? ' (changed)' : ''), col, d);
+    const [x, y, w, h] = b.box, col = COL[b.cls], on = b === ed.sel, stop = st?.b === b;
+    ctx.lineWidth = (on || stop ? 5 : 3) * d; ctx.strokeStyle = col; rr(x, y, w, h, 6 * d); ctx.stroke();
+    label(x, y, (stop ? 'Path stops here · ' : '') + NAME[b.cls] + (!b.orig ? ' (new)' : b.orig !== b.cls ? ' (changed)' : ''), col, d);
     if (on) for (const [cx, cy] of corners(b)) { ctx.beginPath(); ctx.arc(cx, cy, 11 * d, 0, 7); ctx.fillStyle = '#fff'; ctx.fill(); ctx.strokeStyle = col; ctx.stroke(); }
   }
   if (ed.drag?.k === 'new') { const [x, y, w, h] = ed.drag.box; ctx.setLineDash([8 * d, 6 * d]); ctx.strokeStyle = '#fff'; ctx.lineWidth = 3 * d; ctx.strokeRect(x, y, w, h); ctx.setLineDash([]); }
@@ -465,6 +518,10 @@ cv.addEventListener('pointerdown', e => {
   }
   const h = handles().find(h => Math.hypot(h.x - px, h.y - py) < R);
   if (h) { ed.drag = {k: 'h', h: h.k}; select(null); return; }
+  { // dragging the lower half of the path itself slides where it starts
+    const p = ed.path, my = bez(p, 0.5)[1];
+    if (py > my && !hitBox(ed.boxes, px, py)) { const [x] = bez(p, tAtY(p, py)); if (Math.abs(px - x) < halfAt(p, py)) { ed.drag = {k: 'h', h: 'b', dx: p.bx * cv.width - px}; select(null); return; } }
+  }
   const b = hitBox(ed.boxes, px, py);
   if (b) { select(b); ed.drag = {k: 'move', b, x: px, y: py, start: b.box.slice()}; return; }
   select(null); ed.drag = {k: 'new', x: px, y: py, box: [px, py, 0, 0]};
@@ -480,8 +537,8 @@ cv.addEventListener('pointermove', e => {
     if (g.i % 2) x2 = px; else x1 = px; if (g.i > 1) y2 = py; else y1 = py;
     g.b.box = [Math.min(x1, x2), Math.min(y1, y2), Math.abs(x2 - x1), Math.abs(y2 - y1)];
   } else if (g.k === 'h') {
-    if (g.h === 'b') p.bx = cl(px / W, 0.05, 0.95);
-    if (g.h === 'c') { p.cx = cl(px / W, -0.2, 1.2); p.cy = cl(py / H, HY, 1); }
+    if (g.h === 'b') p.bx = cl((px + g.dx) / W, 0.05, 0.95);
+    if (g.h === 'c') { p.cx = cl((2 * px - (p.bx * W + p.ex * W) / 2) / W, -0.5, 1.5); p.cy = cl((2 * py - (H + p.ey * H) / 2) / H, HY - 0.2, 1.3); }
     if (g.h === 'e') { p.ex = cl(px / W, 0, 1); p.ey = cl(py / H, HY + 0.01, 0.97); }
     if (g.h === 'w') { const yb = H - 120 * W / innerWidth; p.w = cl((px - p.bx * W) / W * (H - HY * H) / (yb - HY * H), 0.04, 0.45); }
   }
@@ -500,7 +557,7 @@ document.querySelectorAll('#lbar button').forEach(btn => btn.onclick = () => {
   b.cls = btn.dataset.c; select(null);
 });
 $('cancel').onclick = endEdit;
-$('resetPath').onclick = () => { if (ed) ed.path = {...DEF}; };
+$('resetPath').onclick = () => { if (ed) ed.path = baseShape(); };
 $('save').onclick = async () => {
   if (!ed) return;
   $('save').disabled = true;
@@ -509,25 +566,33 @@ $('save').onclick = async () => {
     const small = document.createElement('canvas'); small.width = src.width; small.height = src.height;
     small.getContext('2d').drawImage(fz, 0, 0, small.width, small.height);   // same scale as live frames
     const vs = await embed(small, all);
-    const before = mem.ex.slice(), beforeP = mem.paths.slice();
+    const before = mem.ex.slice(), beforeP = mem.paths.slice(), beforeR = JSON.parse(JSON.stringify(mem.rules));
     let n = 0;
     ed.boxes.forEach((b, i) => { mem.ex.push({c: b.cls, u: 1, v: vs[i]}); n++; });
     ed.removed.forEach((b, i) => { mem.ex.push({c: 'neg', u: 1, v: vs[ed.boxes.length + i]}); n++; });
     // auto-saved examples that disagree with you go
     const mine = mem.ex.filter(e => e.u);
     mem.ex = mem.ex.filter(e => e.u || !mine.some(m => m.c !== e.c && cos(m.v, e.v) > 0.93));
-    mem.paths.push({v: vs[vs.length - 1], p: {...ed.path}});
-    cap(); save(); lastUndo = before; lastUndoP = beforeP;
-    path = {...ed.path};
+    const R = mem.rules, st = edStop(ed), H = cv.height, ey = ed.path.ey * H;
+    R.base.push({bx: ed.path.bx, w: ed.path.w});
+    if (st) { R.gaps.push(Math.max(-0.3, Math.min(1.5, st.g))); R.blk.push(st.ov); }
+    else { R.free.push({...ed.path}); mem.paths.push({v: vs[vs.length - 1], p: {...ed.path}}); }
+    for (const b of ed.boxes) {     // cars the path runs past (they're closer than its end) taught as "not in front"
+      if (st?.b === b) continue;
+      const by = b.box[1] + b.box[3], ov = overlap(ed.path, b.box);
+      if (by > ey + b.box[3] * 0.4 && by > HY * H && ov > 0) R.pass.push(ov);
+    }
+    cap(); save(); lastUndo = before; lastUndoP = beforeP; lastUndoR = beforeR;
+    path = st ? {...path, bx: ed.path.bx, w: ed.path.w} : {...ed.path};
     endEdit();
-    toast(`Learned ${n} box${n === 1 ? '' : 'es'} and the path from this frame.`);
+    toast(st ? `Learned: stop ${Math.round(gap() * 100)}% of a car's height before cars covering ${Math.round(thr() * 100)}%+ of the path.` : `Learned ${n} box${n === 1 ? '' : 'es'} and your path shape.`);
   } catch (e) { report('Save: ' + (e.message || e)); }
   $('save').disabled = false;
 };
-let lastUndoP = null;
+let lastUndoP = null, lastUndoR = null;
 $('undo').onclick = () => {
   if (!lastUndo) return;
-  mem.ex = lastUndo; if (lastUndoP) mem.paths = lastUndoP; lastUndo = lastUndoP = null; save();
+  mem.ex = lastUndo; if (lastUndoP) mem.paths = lastUndoP; if (lastUndoR) mem.rules = lastUndoR; lastUndo = lastUndoP = lastUndoR = null; save();
   if (mode === 'image') image.done = false;
   $('toast').style.display = 'none';
 };
@@ -583,7 +648,7 @@ $('rec').onchange = fileIn; $('pick').onchange = fileIn;
 $('back').onclick = close;
 $('pause').onclick = () => { paused = !paused; $('pause').textContent = paused ? 'Resume' : 'Pause'; if (mode === 'video' && !stream) paused ? vid.pause() : vid.play(); };
 $('pathBtn').onclick = () => { showPath = !showPath; $('pathBtn').textContent = showPath ? 'Path on' : 'Path off'; if (mode === 'image') image.done = false; };
-$('reset').onclick = () => { mem = {ex: [], paths: []}; save(); };
+$('reset').onclick = () => { mem = {ex: [], paths: [], rules: NORULES()}; path = {...DEF}; save(); };
 $('exp').onclick = () => {
   const blob = new Blob([JSON.stringify(toJSON())], {type: 'application/json'}), a = document.createElement('a');
   a.href = URL.createObjectURL(blob); a.download = `car-overlay-learning-${new Date().toLocaleDateString('en-CA')}.json`;
@@ -593,7 +658,7 @@ $('imp').onchange = async e => {
   const f = e.target.files[0]; e.target.value = ''; if (!f) return;
   try {
     const m = fromJSON(JSON.parse(await f.text()));
-    mem.ex.push(...m.ex); mem.paths.push(...m.paths); cap(); save();
+    mem.ex.push(...m.ex); mem.paths.push(...m.paths); for (const k in m.rules) mem.rules[k].push(...m.rules[k]); cap(); save();
     fail(`Imported ${m.ex.length} boxes and ${m.paths.length} path examples.`);
   } catch (err) { fail('That file could not be imported.'); }
 };
@@ -602,7 +667,7 @@ addEventListener('error', e => report('Error: ' + e.message));
 addEventListener('unhandledrejection', e => report('Error: ' + (e.reason?.message || e.reason)));
 $('homeStatus').onclick = () => { if (!loading && !det) models().catch(() => {}); };
 try { navigator.serviceWorker?.register('sw.js'); } catch (e) {}
-load(); stats();
+load(); path = baseShape(); stats();
 if (typeof tf === 'undefined' || typeof cocoSsd === 'undefined') report('The detection library did not load. Check your signal and reload.');
 else models().catch(() => {});
 }
