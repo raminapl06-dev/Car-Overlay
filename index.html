@@ -552,7 +552,11 @@ function bend(p, t) {          // Catmull-Rom through 0, o1…o5, 0 at t = 0, 1/
   return 0.5 * (2 * p1 + (-p0 + p2) * u + (2 * p0 - 5 * p1 + 4 * p2 - p3) * u * u + (-p0 + 3 * p1 - 3 * p2 + p3) * u * u * u);
 }
 function bez(p, t) { const [x, y] = bez0(p, t); return [x + bend(p, t) * cv.width, y]; }
-function halfAt(p, y) { const H = cv.height, hy = HY * H; return p.w * cv.width * Math.max(0.06, (y - hy) / (H - hy)); }
+function horizon() {           // where the path narrows to: the lane lines' meeting point when they're found, else your setting
+  const La = editing ? ed?.lanes : lanes;
+  return La?.conf > 0.3 ? La.vy / La.h : HY;
+}
+function halfAt(p, y) { const H = cv.height, hy = horizon() * H; return p.w * cv.width * Math.max(0.06, (y - hy) / (H - hy)); }
 function tAtY(p, y) {          // first point along the path that reaches height y
   for (let i = 1; i <= 60; i++) { const t = i / 60; if (bez(p, t)[1] <= y) return t; }
   return 1;
@@ -608,137 +612,149 @@ function drawPath(p, tEnd) {
 }
 
 // ---------- lane markings ----------
-// Finds painted lane lines (white or yellow) in the small frame: thin stripes brighter than the road on both sides.
-// Stripes near the car are voted into straight lines, then each line is bent to follow its paint further up.
-// The blue path is centred in the lane between the two lines; how you place it inside the lane is learned from your saves.
-let lanes = null;
-const LW0 = 0.9;                                   // lane width at the hood, share of the frame, until both lines are seen
-function solve3(M, v) {
-  const D = m => m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
-  const d = D(M); if (Math.abs(d) < 1e-9) return null;
-  return [0, 1, 2].map(c => D(M.map((r, i) => r.map((x, j) => j === c ? v[i] : x))) / d);
-}
-function lineX(l, s) { const t = Math.min(s, l.top); return l.a + l.b * t + l.c * t * t + (s - t) * (l.b + 2 * l.c * t); }
-function refine(c, P, w) {            // fit x = a + b·s + c·s² to the paint along a line, reaching further up each round
-  let a = c.xb, b = c.xt - c.xb, q = 0, top = 0, n = 0, rows;
-  for (const sMax of [0.7, 0.85, 1.01]) {
-    const S = new Float64Array(5), T = new Float64Array(3); n = 0; top = 0; rows = new Uint8Array(51);
-    for (let i = 0; i < P.length; i += 3) {
-      const x = P[i], s = P[i + 1]; if (s > sMax) continue;
-      if (Math.abs(x - (a + b * s + q * s * s)) > w * (0.015 + 0.03 * (1 - s))) continue;
-      let p = P[i + 2]; for (let k = 0; k < 5; k++) { S[k] += p; if (k < 3) T[k] += p * x; p *= s; }
-      n++; if (s > top) top = s; rows[Math.round(s * 50)] = 1;
+// Lane paint is found as thin stripes that are brighter OR darker than the road right beside them (white paint on dark
+// asphalt, and the dark-edged dashes you get on light concrete). The two lines of your lane are fitted together as one
+// model: both run toward the same vanishing point on the horizon, a lane apart, with a shared bend for curves. That keeps
+// them off cars and off random edges. Car boxes are blanked out first. Starting values come from highway driving footage
+// (your lane is ~2.7x as wide at the bottom as the bottom is below the horizon); after that it tracks frame to frame.
+let lanes = null, HZ = null;              // HZ: horizon height found from the lane lines (share of screen), or null
+const LANEKEY = 'caroverlay.lane';
+let laneRatio = 2.7, laneVx = 0.5, lastLaneSave = 0;
+try { const l = JSON.parse(localStorage.getItem(LANEKEY) || 'null'); if (l) { laneRatio = l.ratio; laneVx = l.vx; HZ = l.hz; } } catch (e) {}
+const laneHZ = () => HZ ?? Math.min(0.75, HY + 0.06);   // where to look for the horizon
+function laneEvidence(img, y0, y1, vy) {
+  const w = img.width, d = img.data, E = new Float32Array(w * img.height), g = new Float32Array(w), sat = new Float32Array(w);
+  for (let y = Math.max(0, y0); y <= y1; y++) {
+    const o = y * w * 4;
+    for (let x = 0; x < w; x++) { const i = o + x * 4, r = d[i], G = d[i + 1], B = d[i + 2]; g[x] = 0.3 * r + 0.59 * G + 0.11 * B + Math.max(0, (r + G) / 2 - B) * 0.8; sat[x] = Math.max(r, G, B) - Math.min(r, G, B); }
+    const k = Math.max(2, Math.round(w * 0.022 * Math.max(0, (y - vy) / Math.max(1, y1 - vy))) + 1);
+    for (let x = k; x < w - k; x++) {
+      const a = g[x - k], b = g[x + k], v = g[x];
+      const e = Math.max(v - Math.max(a, b), (Math.min(a, b) - v) * 0.9);
+      if (e < 4 || sat[x - k] > 55 || sat[x + k] > 55) continue;          // paint sits on grey road
+      E[y * w + x] = Math.min(1, (e - 3) / 22);
     }
-    if (n < 10) return null;
-    const r = top > 0.4 ? solve3([[S[0], S[1], S[2]], [S[1], S[2], S[3]], [S[2], S[3], S[4]]], [...T]) : null;
-    if (r && Math.abs(r[2]) < 0.6 * w) [a, b, q] = r;
-    else { const dt = S[0] * S[2] - S[1] * S[1]; if (Math.abs(dt) > 1e-9) { a = (T[0] * S[2] - T[1] * S[1]) / dt; b = (S[0] * T[1] - S[1] * T[0]) / dt; q = 0; } }
   }
-  const cover = rows.reduce((x, y) => x + y, 0) / (top * 50 + 1);   // paint must show up along the line, not in one spot
-  return cover < 0.22 ? null : {a, b, c: q, top, miss: 0, n};
+  return E;
 }
-function smoothLine(o, n, w) {
-  if (!n) return o && o.miss < 3 ? {...o, miss: o.miss + 1} : null;
-  if (!o || Math.abs(n.a - o.a) > 0.12 * w || Math.abs(n.a + n.b - o.a - o.b) > 0.12 * w) return n;
-  const f = 0.45; return {a: o.a + (n.a - o.a) * f, b: o.b + (n.b - o.b) * f, c: o.c + (n.c - o.c) * f, top: o.top + (n.top - o.top) * f, miss: 0, n: n.n};
+const laneX = (L, xb, y, c = L.c) => { const u = (y - L.vy) / (L.yb - L.vy); return L.vx + (xb - L.vx) * u + c * (1 - u) * (1 - u); };
+function lineScore(E, M, w, L, xb, c, step, nMin = 0) {
+  let s = 0, n = 0, tot = 0;
+  const y0 = Math.ceil(L.vy + (L.yb - L.vy) * 0.12);
+  for (let y = y0; y <= L.yb; y += step) {
+    tot++;
+    const u = (y - L.vy) / (L.yb - L.vy), xi = Math.round(L.vx + (xb - L.vx) * u + c * (1 - u) * (1 - u));
+    if (xi < 2 || xi >= w - 2) continue;
+    const r = y * w + xi; if (M[r]) continue;
+    const t = u > 0.5 ? 2 : 1; let m = 0;
+    for (let j = -t; j <= t; j++) { const v = E[r + j]; if (v > m) m = v; }
+    s += m; n++;
+  }
+  return n >= Math.max(6, tot * 0.3) ? s / Math.max(n, nMin) : 0;   // short lines can't score high on a few lucky rows
+}
+function profile(E, M, w, L, lo, hi, st, step) {
+  const nMin = L.nMin || 0;
+  const P = [];
+  for (let xb = lo; xb <= hi; xb += st) P.push([xb, lineScore(E, M, w, L, xb, L.c, step, nMin)]);
+  const pk = [];
+  for (let i = 0; i < P.length; i++) { const v = P[i][1]; if (v < 0.12) continue; let ok = true; for (let j = Math.max(0, i - 3); j <= Math.min(P.length - 1, i + 3); j++) if (P[j][1] > v) ok = false; if (ok) pk.push({x: P[i][0], s: v}); }
+  return pk;
+}
+function bestPair(E, M, w, L, pv, step) {
+  const dep = L.yb - L.vy, W0 = laneRatio * dep, st = Math.max(1, w * 0.012);
+  const lo = pv ? [pv.xl - 0.18 * w, Math.min(L.vx - 0.04 * w, pv.xl + 0.18 * w)] : [L.vx - 1.2 * dep * laneRatio, L.vx - 0.15 * dep * laneRatio];
+  const hi = pv ? [Math.max(L.vx + 0.04 * w, pv.xr - 0.18 * w), pv.xr + 0.18 * w] : [L.vx + 0.15 * dep * laneRatio, L.vx + 1.2 * dep * laneRatio];
+  const PL = profile(E, M, w, L, lo[0], lo[1], st, step), PR = profile(E, M, w, L, hi[0], hi[1], st, step);
+  let best = null;
+  const cons = (xl, xr) => -0.5 * Math.abs(Math.log((xr - xl) / W0)) - (pv ? (Math.abs(xl - pv.xl) + Math.abs(xr - pv.xr)) / w * 0.8 : 0);
+  for (const l of PL) for (const r of PR) { const J = l.s + r.s + cons(l.x, r.x); if (!best || J > best.J) best = {J, xl: l.x, xr: r.x, sl: l.s, sr: r.s}; }
+  for (const l of PL) { const xr = l.x + W0, J = l.s + 0.06 + cons(l.x, xr) - 0.1; if (!best || J > best.J) best = {J, xl: l.x, xr, sl: l.s, sr: 0}; }
+  for (const r of PR) { const xl = r.x - W0, J = r.s + 0.06 + cons(xl, r.x) - 0.1; if (!best || J > best.J) best = {J, xl, xr: r.x, sl: 0, sr: r.s}; }
+  return best;
 }
 function findLanes(img, boxes, prev) {
-  const w = img.width, h = img.height, yt = Math.round((HY + 0.03) * h), yb = Math.min(h - 2, Math.round(HOOD * h) - 2), span = yb - yt;
-  if (span < 24) return null;
-  if (prev && (prev.w !== w || prev.yb !== yb || prev.yt !== yt)) prev = null;
-  const d = img.data, step = span > 150 ? 2 : 1, P = [], g = new Float32Array(w), sat = new Float32Array(w), kb = w / cv.width;
-  const masks = boxes.filter(o => !o.miss && o.cls !== 'stop sign').map(o => { const b = o.target || o.box; return [b[0] * kb - 2, b[1] * kb, (b[0] + b[2]) * kb + 2, (b[1] + b[3]) * kb + 2]; });
-  let band = 0;
-  for (let y = yt; y <= yb; y += step) {
-    const s = (yb - y) / span, o = y * w * 4; let mean = 0;
-    for (let x = 0; x < w; x++) { const i = o + x * 4, r = d[i], G = d[i + 1], B = d[i + 2]; g[x] = 0.3 * r + 0.59 * G + 0.11 * B + Math.max(0, (r + G) / 2 - B) * 0.8; sat[x] = Math.max(r, G, B) - Math.min(r, G, B); mean += g[x]; }
-    mean /= w; if (s >= 0.08 && s <= 0.65) band++;
-    const k = Math.max(2, Math.round(w * 0.03 * (1 - s)) + 1), mk = masks.filter(m => y >= m[1] && y <= m[3]);
-    for (let x = k; x < w - k; x++) {
-      const v = g[x], t = v - Math.max(g[x - k], g[x + k]);
-      if (t < 16 || v < mean + 10 || sat[x - k] > 45 || sat[x + k] > 45) continue;   // paint sits on grey road
-      if (mk.length && mk.some(m => x >= m[0] && x <= m[2])) continue;
-      P.push(x, s, Math.min(t, 80));
+  const w = img.width, h = img.height, yb = Math.min(h - 1, Math.round(HOOD * h) - 2);
+  let pv = prev && prev.w === w && prev.yb === yb ? prev : null;
+  const run = (vyC, vyR, vxC, vxR, nY, nX, step) => {
+    const y0 = Math.floor(vyC - vyR), E = laneEvidence(img, y0, yb, vyC), M = new Uint8Array(w * h), kb = w / cv.width;
+    for (const o of boxes) {
+      if (o.miss || o.cls === 'stop sign') continue;
+      const b = o.target || o.box, x0 = Math.max(0, Math.floor(b[0] * kb) - 1), x1 = Math.min(w - 1, Math.ceil((b[0] + b[2]) * kb) + 1), y1 = Math.min(h - 1, Math.ceil((b[1] + b[3]) * kb) + 1);
+      for (let y = Math.max(0, Math.floor(b[1] * kb)); y <= y1; y++) M.fill(1, y * w + x0, y * w + x1 + 1);
     }
-  }
-  // vote: every line is "x at the bottom" (xb) and "x near the horizon" (xt)
-  const NT = 48, NB = 72, t0 = -0.25 * w, t1 = 1.25 * w, b0 = -w, b1 = 2 * w, A = new Float32Array(NT * NB);
-  for (let i = 0; i < P.length; i += 3) {
-    const x = P[i], s = P[i + 1], wt = P[i + 2]; if (s < 0.08 || s > 0.65) continue;
-    for (let ti = 0; ti < NT; ti++) {
-      const xt = t0 + (t1 - t0) * (ti + 0.5) / NT, bi = Math.floor(((x - s * xt) / (1 - s) - b0) / (b1 - b0) * NB);
-      if (bi >= 0 && bi < NB) A[ti * NB + bi] += wt;
+    let best = null;
+    for (let iy = 0; iy < nY; iy++) for (let ix = 0; ix < nX; ix++) {
+      const vy = vyC - vyR + 2 * vyR * (nY > 1 ? iy / (nY - 1) : 0.5), vx = vxC - vxR + 2 * vxR * (nX > 1 ? ix / (nX - 1) : 0.5);
+      if (yb - vy < 0.2 * h) continue;
+      const L = {vx, vy, yb, c: pv ? pv.c : 0, nMin: (yb - vyC) * 0.88 / step * 0.7}, r = bestPair(E, M, w, L, pv, step);
+      if (r) r.J -= 1.2 * Math.abs(vy - vyC) / h + 0.4 * Math.abs(vx - vxC) / w;   // the horizon and straight-ahead don't jump around
+      if (r && (!best || r.J > best.J)) best = {...r, vx, vy};
     }
-  }
-  const cand = [], minV = band * 12;
-  for (let ti = 1; ti < NT - 1; ti++) for (let bi = 1; bi < NB - 1; bi++) {
-    const v = A[ti * NB + bi]; if (!v) continue;
-    let ok = true, sum = 0;
-    for (let a = -1; a <= 1 && ok; a++) for (let b = -1; b <= 1; b++) { const u = A[(ti + a) * NB + bi + b]; sum += u; if (u > v || (u === v && (a < 0 || (a === 0 && b < 0)))) { ok = false; break; } }
-    if (ok && sum >= minV) cand.push({xt: t0 + (t1 - t0) * (ti + 0.5) / NT, xb: b0 + (b1 - b0) * (bi + 0.5) / NB, v: sum});
-  }
-  const c0 = prev?.L && prev?.R ? (prev.L.a + prev.R.a) / 2 : baseShape().bx * w;
-  const sideOk = (c, L) => (L ? c.xb < c0 && c.xt - c.xb > 0.04 * w : c.xb > c0 && c.xb - c.xt > 0.04 * w) && c.xt > 0.1 * w && c.xt < 0.9 * w;
-  // both lane lines head for the same point near the horizon: take it from last frame, or from the strongest line
-  const best = cand.filter(c => sideOk(c, true) || sideOk(c, false)).sort((a, b) => b.v - a.v)[0];
-  const vp = prev?.L && prev?.R ? (prev.L.a + prev.L.b + prev.R.a + prev.R.b) / 2 : best?.xt;
-  const pick = side => {
-    const pl = prev?.[side], L = side === 'L';
-    const C = cand.filter(c => sideOk(c, L) && Math.abs(c.xt - vp) < 0.15 * w)
-      .map(c => ({...c, v: c.v * (pl ? 1 + 1.5 * Math.exp(-((c.xb - pl.a) ** 2 + (c.xt - pl.a - pl.b) ** 2) / (2 * (0.07 * w) ** 2)) : 1)}));
-    if (!C.length) return null;
-    const top = Math.max(...C.map(c => c.v));
-    for (const c of C.filter(c => c.v >= 0.4 * top).sort((a, b) => L ? b.xb - a.xb : a.xb - b.xb)) { const r = refine(c, P, w); if (r && Math.abs(r.a - c.xb) < 0.08 * w && Math.abs(r.a + r.b - c.xt) < 0.15 * w) return r; }
-    return null;
+    if (!best) return null;
+    // bend: lets both lines curve together further up
+    const L = {vx: best.vx, vy: best.vy, yb, c: 0};
+    let bc = pv ? pv.c : 0, bs = -1;
+    for (let k = -8; k <= 8; k++) {   // only a real, steady bend wins: straight is favoured and the bend can't jump
+      const c = k * w * 0.01, s = lineScore(E, M, w, L, best.xl, c, step) + lineScore(E, M, w, L, best.xr, c, step) - Math.abs(c) / w * 1.5 - (pv ? Math.abs(c - pv.c) / w * 1.5 : 0);
+      if (s > bs) { bs = s; bc = c; }
+    }
+    return {...best, c: bc, sl: best.sl && lineScore(E, M, w, L, best.xl, bc, 1), sr: best.sr && lineScore(E, M, w, L, best.xr, bc, 1)};
   };
-  let L = pick('L'), R = pick('R');
-  if (L && R && (R.a - L.a < 0.3 * w || R.a - L.a > 3 * w || lineX(R, 0.6) < lineX(L, 0.6) + 0.05 * w)) { if (L.n >= R.n) R = null; else L = null; }
-  const out = {w, h, yb, yt, L: smoothLine(prev?.L, L, w), R: smoothLine(prev?.R, R, w), lw: prev?.lw || null};
-  if (out.L && out.R && !out.L.miss && !out.R.miss) out.lw = [out.R.a - out.L.a, out.R.b - out.L.b];
-  const cs = l => l ? 0.75 ** l.miss : 0;
-  out.conf = out.L && out.R ? Math.min(cs(out.L), cs(out.R)) : 0.55 * (cs(out.L) || cs(out.R));
-  return out.conf ? out : null;
+  let r = null;
+  if (pv) r = run(pv.vy, 0.03 * h, pv.vx, 0.05 * w, 5, 7, 1);
+  if (!r || Math.max(r.sl, r.sr) < 0.15) { pv = null; r = run(laneHZ() * h, (HZ == null ? 0.12 : 0.06) * h, w * laneVx, 0.2 * w, 9, 11, 2); }
+  const q = s => Math.max(0, Math.min(1, (s - 0.12) / 0.18));
+  const conf = r ? (r.sl && r.sr ? Math.min(q(r.sl), q(r.sr)) : 0.5 * q(r.sl || r.sr)) : 0;
+  if (!r || conf < 0.15) { if (prev && (prev.miss || 0) < 4) return {...prev, miss: (prev.miss || 0) + 1, conf: prev.conf * 0.7}; return null; }
+  let out = {w, h, yb, vx: r.vx, vy: r.vy, xl: r.xl, xr: r.xr, c: r.c, sl: r.sl, sr: r.sr, conf, miss: 0};
+  if (prev && prev.w === w && prev.yb === yb && Math.abs(prev.xl - out.xl) < 0.15 * w && Math.abs(prev.xr - out.xr) < 0.15 * w) {
+    const f = 0.5; for (const k of ['vx', 'vy', 'xl', 'xr', 'c']) out[k] = prev[k] + (out[k] - prev[k]) * f;
+  }
+  if (r.sl && r.sr && conf > 0.5) laneRatio += ((out.xr - out.xl) / (yb - out.vy) - laneRatio) * 0.05;   // learn this road's lane width
+  if (conf > 0.8 && r.sl > 0.25 && r.sr > 0.25) {   // remember where this phone's horizon and straight-ahead are, across visits
+    HZ = HZ == null ? out.vy / h : HZ + (out.vy / h - HZ) * 0.03; laneVx += (out.vx / w - laneVx) * 0.03;
+    const t = Date.now(); if (t - lastLaneSave > 5000) { lastLaneSave = t; try { localStorage.setItem(LANEKEY, JSON.stringify({ratio: laneRatio, vx: laneVx, hz: HZ})); } catch (e) {} }
+  }
+  return out;
 }
-function laneAt(s, La) {             // lane centre and half width at height s, in small-frame px
-  const {L, R, w} = La, lw = La.lw || [LW0 * w, -LW0 * w * 0.95], wid = Math.max(2, lw[0] + lw[1] * s);
-  if (L && R) { const xl = lineX(L, s), xr = lineX(R, s); return [(xl + xr) / 2, Math.max(1, (xr - xl) / 2)]; }
-  return L ? [lineX(L, s) + wid / 2, wid / 2] : [lineX(R, s) - wid / 2, wid / 2];
+function laneAtY(y, La) {           // lane centre and half width at height y (small-frame px)
+  const xl = laneX(La, La.xl, y), xr = laneX(La, La.xr, y);
+  return [(xl + xr) / 2, Math.max(1, (xr - xl) / 2)];
 }
 function laneRule() { const R = mem.rules.lane || []; return {off: recent(R, x => x.off) ?? 0, wr: recent(R, x => x.wr) ?? 0.7}; }
 // The learned path, pulled into the lane: centre, bends and width follow the paint; how far it goes stays yours.
 function lanePath(p, La = lanes) {
   if (!La || !La.conf) return p;
-  const W = cv.width, H = cv.height, k = W / La.w, span = La.yb - La.yt, {off, wr} = laneRule();
-  const eY = Math.max(p.ey, HY + 0.02), y0 = HOOD * H, y1 = eY * H, sOf = y => (La.yb - y / k) / span;
-  const X = t => { const [c, hw] = laneAt(sOf(y0 + (y1 - y0) * t), La); return (c + off * 2 * hw) * k; };
-  const q = {...p, cy: (HOOD + eY) / 2}, x0 = X(0), x1 = X(1);
+  const W = cv.width, H = cv.height, k = W / La.w, {off, wr} = laneRule(), hz = La.vy / La.h;
+  const eY = Math.max(p.ey, hz + 0.03), y0 = HOOD * H, y1 = eY * H;
+  const X = t => { const [c, hw] = laneAtY((y0 + (y1 - y0) * t) / k, La); return (c + off * 2 * hw) * k; };
+  const q = {...p, ey: eY, cy: (HOOD + eY) / 2}, x0 = X(0), x1 = X(1);
   q.bx = x0 / W; q.ex = x1 / W; q.cx = (2 * X(0.5) - (x0 + x1) / 2) / W;
   for (const key of OK) q[key] = 0;
   OK.forEach((key, i) => { const t = (i + 1) / 6; q[key] = Math.max(-0.5, Math.min(0.5, (X(t) - bez0(q, t)[0]) / W)); });
-  q.w = Math.max(0.04, Math.min(0.45, wr * laneAt(sOf(y0), La)[1] * k / W * (H - HY * H) / Math.max(1, y0 - HY * H)));
+  q.w = Math.max(0.04, Math.min(0.45, wr * laneAtY(y0 / k, La)[1] * k / W * (H - hz * H) / Math.max(1, y0 - hz * H)));
   const out = {...p};
-  for (const key of ['bx', 'cx', 'cy', 'ex', 'w', ...OK]) out[key] = p[key] + (q[key] - p[key]) * La.conf;
+  for (const key of ['bx', 'cx', 'cy', 'ex', 'ey', 'w', ...OK]) out[key] = p[key] + (q[key] - p[key]) * La.conf;
   return out;
 }
 function laneLearn(path, La) {       // where you put the path inside the lane, from a save
   if (!La || La.conf < 0.5) return null;
-  const W = cv.width, H = cv.height, k = W / La.w, y0 = HOOD * H, [c, hw] = laneAt((La.yb - y0 / k) / (La.yb - La.yt), La);
-  const half = path.w * W * (y0 - HY * H) / (H - HY * H) / k;
+  const W = cv.width, H = cv.height, k = W / La.w, y0 = HOOD * H, hz = La.vy / La.h, [c, hw] = laneAtY(y0 / k, La);
+  const half = path.w * W * (y0 - hz * H) / (H - hz * H) / k;
   return {off: Math.max(-0.4, Math.min(0.4, (path.bx * W / k - c) / (2 * hw))), wr: Math.max(0.2, Math.min(1.3, half / hw))};
 }
 function drawLanes(La, lw) {
   if (!La) return;
-  const k = cv.width / La.w, span = La.yb - La.yt, s0 = (La.yb - HOOD * cv.height / k) / span;
-  ctx.strokeStyle = '#7dffb0'; ctx.lineWidth = lw; ctx.setLineDash([]);
-  for (const l of [La.L, La.R]) {
-    if (!l) continue;
-    ctx.globalAlpha = 0.85 * 0.6 ** l.miss; ctx.beginPath();
-    for (let i = 0; i <= 24; i++) { const s = s0 + (l.top - s0) * i / 24, x = lineX(l, s) * k, y = (La.yb - s * span) * k; i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }
+  const k = cv.width / La.w;
+  ctx.strokeStyle = '#7dffb0'; ctx.lineWidth = lw; ctx.setLineDash([]); ctx.globalAlpha = 0.85 * 0.6 ** (La.miss || 0);
+  for (const [xb, sc] of [[La.xl, La.sl], [La.xr, La.sr]]) {
+    ctx.setLineDash(sc ? [] : [10 * lw / 3, 8 * lw / 3]);       // dashed: not seen, placed a lane-width from the other line
+    ctx.beginPath();
+    for (let i = 0; i <= 24; i++) { const y = La.vy + (La.yb - La.vy) * (0.15 + 0.85 * i / 24), x = laneX(La, xb, y) * k; i ? ctx.lineTo(x, y * k) : ctx.moveTo(x, y * k); }
     ctx.stroke();
   }
-  ctx.globalAlpha = 1;
+  ctx.setLineDash([]); ctx.globalAlpha = 1;
 }
-
 // ---------- drawing ----------
 function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect ? ctx.roundRect(x, y, w, h, r) : ctx.rect(x, y, w, h); }
 function label(x, y, t, col, d) {
@@ -1051,7 +1067,7 @@ cv.addEventListener('pointermove', e => {
       OK.forEach((k, j) => { const f = [1, 0.45, 0.15][Math.abs(j - i)] || 0; p[k] = cl(g.start[j] + delta * f, -0.5, 0.5); });
     }
     if (g.h === 'e') { p.ex = cl(px / W, 0, 1); p.ey = cl(py / H, HY + 0.02, HOOD - 0.02); }
-    if (g.h === 'w') { const [x, y] = bez(p, 0.25); p.w = cl((px - x) / W * (H - HY * H) / Math.max(1, y - HY * H), 0.04, 0.45); }
+    if (g.h === 'w') { const [x, y] = bez(p, 0.25); p.w = cl((px - x) / W * (H - horizon() * H) / Math.max(1, y - horizon() * H), 0.04, 0.45); }
   }
 });
 cv.addEventListener('pointercancel', () => { if (ed?.drag) { undoDrag(); ed.drag = null; } });
@@ -1198,6 +1214,16 @@ $('errX').onclick = clearErr;
 addEventListener('error', e => report('Error: ' + e.message));
 addEventListener('unhandledrejection', e => report('Error: ' + (e.reason?.message || e.reason)));
 $('homeStatus').onclick = () => { if (!loading && !det) models().catch(() => {}); };
+if (location.hash === '#dbg') window.dbg = {   // test hook: run one picture through detection + lanes, keeping lane memory
+  async step(img) {
+    const W = cv.width, H = cv.height, s = Math.max(W / img.naturalWidth, H / img.naturalHeight), sw = W / s, sh = H / s;
+    sctx.drawImage(img, (img.naturalWidth - sw) / 2, (img.naturalHeight - sh) / 2, sw, sh, 0, 0, src.width, src.height);
+    const {out} = await analyze(src, false);
+    lanes = findLanes(sctx.getImageData(0, 0, src.width, src.height), out, lanes);
+    return {lanes: lanes && JSON.parse(JSON.stringify(lanes)), boxes: out.map(o => o.box.map(v => v * src.width / W)), hy: HY, hood: HOOD, w: src.width, h: src.height};
+  },
+  reset() { lanes = null; },
+};
 try { navigator.serviceWorker?.register('sw.js'); } catch (e) {}
 load(); path = baseShape(); stats(); retrain();
 if (typeof tf === 'undefined' || typeof cocoSsd === 'undefined') report('The detection library did not load. Check your signal and reload.');
