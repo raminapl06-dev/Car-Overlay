@@ -101,7 +101,7 @@ const $ = i => document.getElementById(i);
 const cv = $('cv'), ctx = cv.getContext('2d'), vid = $('vid');
 const src = document.createElement('canvas'), sctx = src.getContext('2d', {willReadFrequently: true});
 const VEH = {car: 'Car', truck: 'Truck', bus: 'Bus'};
-const KEY = 'caroverlay.v2';
+const KEY = 'caroverlay.v2', VER = 4;
 let det = null, feat = null, stream = null, image = null, mode = null;
 let running = false, paused = false, busy = false, showPath = true;
 let dets = [], lastT = 0, fpsS = 0, pathEnd = null, lastSelf = 0, lastUndo = null;
@@ -137,11 +137,11 @@ function stats() {
 
 // ---- models (weights ship as base64 JSON beside the page) ----
 async function bundle(dir, name) {
-  const m = await (await fetch(dir + '/model.json')).json();
+  const m = await (await fetch(dir + '/model.json?v=' + VER, {cache: 'no-cache'})).json();
   const bin = new Uint8Array(m.bytes); let o = 0;
   for (let k = 0; k < m.parts; k++) {
     status(`Loading the ${name}… ${Math.round(100 * k / m.parts)}%`);
-    const r = await fetch(`${dir}/w${k}.json`);
+    const r = await fetch(`${dir}/w${k}.json?v=${VER}`);
     if (!r.ok) throw new Error(`${name} part ${k} failed (${r.status})`);
     const b = atob(await r.json());
     for (let i = 0; i < b.length; i++) bin[o++] = b.charCodeAt(i);
@@ -162,6 +162,7 @@ function models() {
     try {
       const m = await tf.loadLayersModel(await bundle('mn', 'learning model'));
       feat = tf.model({inputs: m.inputs, outputs: m.getLayer('global_average_pooling2d_1').output});
+      ES = feat.inputs[0].shape[1] || 128;  // follow whatever size the model file says
       tf.tidy(() => feat.predict(tf.zeros([EB, ES, ES, 3]))).dispose?.();
     } catch (e) { feat = null; report('Learning is off: ' + e.message); }
     status('Warming up…');
@@ -195,7 +196,7 @@ function grab() {
 
 // Embeddings always run as a batch of 8 crops at 128 px, so the GPU never has to
 // compile new shaders mid-drive (that was what caused multi-second freezes).
-const EB = 8, ES = 128;
+const EB = 8; let ES = 128;
 async function embed(list) {
   const boxes = [];
   for (let i = 0; i < EB; i++) {
