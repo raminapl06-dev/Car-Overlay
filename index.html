@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>Car overlay</title>
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
@@ -653,6 +653,26 @@ function drawLines() {
   line(HY * H, '#ffffff', [12 * d, 8 * d], 'Horizon');
   line(Math.min(HOOD * H, H - 3 * d), '#ff9f43', [], 'Hood starts here (path begins above it)');
 }
+// ---------- pinch zoom with real touch events (iPhone) ----------
+// Listen on the whole page, so a finger that lands on a bar or label still counts toward the pinch.
+const twoTouch = e => editing && !setting && e.touches.length >= 2;
+document.addEventListener('touchstart', e => {
+  if (twoTouch(e)) { e.preventDefault(); pinchStart(tpos(e.touches[0]), tpos(e.touches[1])); }
+}, {passive: false});
+document.addEventListener('touchmove', e => {
+  if (!editing) return;
+  if (twoTouch(e)) { e.preventDefault(); if (!pinch) pinchStart(tpos(e.touches[0]), tpos(e.touches[1])); else pinchMove(tpos(e.touches[0]), tpos(e.touches[1])); }
+  else if (pinch) e.preventDefault();                 // one finger left after a pinch: stay still, don't edit
+}, {passive: false});
+const touchDone = e => {
+  if (!pinch) return;
+  if (e.touches.length >= 2) pinchStart(tpos(e.touches[0]), tpos(e.touches[1]));   // a finger lifted, two remain: carry on from here
+  else if (!e.touches.length) pinch = null;                                         // all fingers up: back to editing
+};
+document.addEventListener('touchend', touchDone, {passive: false});
+document.addEventListener('touchcancel', touchDone, {passive: false});
+for (const g of ['gesturestart', 'gesturechange', 'gestureend']) document.addEventListener(g, e => e.preventDefault(), {passive: false});   // stop Safari zooming the page
+
 // ---------- live tap: quick "not a vehicle" ----------
 function hitBox(list, px, py) {
   return list.filter(o => { const [x, y, w, h] = o.box; return px >= x && px <= x + w && py >= y && py <= y + h; })
@@ -685,7 +705,7 @@ function cutPath(p, t) {       // the same path, ending at t (so you edit what y
 }
 function openEditor(frame, list, p) {
   fz.width = cv.width; fz.height = cv.height; fctx.drawImage(frame, 0, 0, fz.width, fz.height);
-  vw = {s: 1, ox: 0, oy: 0}; fingers.clear(); pinch = null;
+  vw = {s: 1, ox: 0, oy: 0}; pinch = null;
   ed = {boxes: list.map(o => ({box: (o.target || o.box).slice(), cls: o.cls, orig: o.cls, vec: o.vec, was: (o.target || o.box).slice()})),
         removed: [], path: p, sel: null, drag: null};
   editing = true; vid.style.visibility = 'hidden'; if (!stream && mode === 'video') vid.pause();
@@ -695,7 +715,7 @@ function openEditor(frame, list, p) {
   $('save').textContent = queue.length > 1 && qi + 1 < queue.length ? 'Save, next' : 'Save';
   $('count').innerHTML = queue.length ? `Frame <b>${qi + 1}</b> of ${queue.length}` : 'Teaching';
   hint(qi > 0 ? 'Checked again with what you just taught. Fix anything still wrong, then Save.' :
-    'Two fingers to zoom. Drag the big dot to set where the path stops, the small dots to follow the lane, the light dot for width, or slide the path sideways. Drag on empty space to draw a box; tap a box to label it.');
+    'Pinch with two fingers to zoom and move around. Drag the big dot to set where the path stops, the small dots to follow the lane, the light dot for width, or slide the path sideways. Drag on empty space to draw a box; tap a box to label it.');
 }
 function screenFrame() {      // a copy of what's on screen right now
   if (mode !== 'image' && !grab()) return null;
@@ -786,8 +806,9 @@ function drawEditor() {
   ctx.drawImage(fz, 0, 0);
   ctx.fillStyle = 'rgba(0,0,0,.15)'; ctx.fillRect(0, 0, cv.width, cv.height);
   drawPath(ed.path, 1);
+  const z = d / vw.s;   // lines, labels and dots keep their on-screen size when zoomed in
   // path spine + handles
-  ctx.setLineDash([6 * d, 6 * d]); ctx.strokeStyle = 'rgba(255,255,255,.6)'; ctx.lineWidth = 1.5 * d; ctx.beginPath();
+  ctx.setLineDash([6 * z, 6 * z]); ctx.strokeStyle = 'rgba(255,255,255,.6)'; ctx.lineWidth = 1.5 * z; ctx.beginPath();
   for (let i = 0; i <= 20; i++) { const [x, y] = bez(ed.path, i / 20); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); } ctx.stroke(); ctx.setLineDash([]);
   for (const h of handles()) {
     const r = (h.k === 'e' ? 13 : h.k === 'w' ? 10 : 9) * d / vw.s;
@@ -797,11 +818,11 @@ function drawEditor() {
   const st = edStop(ed);
   for (const b of ed.boxes) {
     const [x, y, w, h] = b.box, col = COL[b.cls], on = b === ed.sel, stop = st?.b === b;
-    ctx.lineWidth = (on || stop ? 5 : 3) * d; ctx.strokeStyle = col; rr(x, y, w, h, 6 * d); ctx.stroke();
-    label(x, y, (stop ? 'Path stops here · ' : '') + NAME[b.cls] + (!b.orig ? ' (new)' : b.orig !== b.cls ? ' (changed)' : ''), col, d);
-    if (on) for (const [cx, cy] of corners(b)) { ctx.beginPath(); ctx.arc(cx, cy, 11 * d, 0, 7); ctx.fillStyle = '#fff'; ctx.fill(); ctx.strokeStyle = col; ctx.stroke(); }
+    ctx.lineWidth = (on || stop ? 5 : 3) * z; ctx.strokeStyle = col; rr(x, y, w, h, 6 * z); ctx.stroke();
+    label(x, y, (stop ? 'Path stops here · ' : '') + NAME[b.cls] + (!b.orig ? ' (new)' : b.orig !== b.cls ? ' (changed)' : ''), col, z);
+    if (on) for (const [cx, cy] of corners(b)) { ctx.beginPath(); ctx.arc(cx, cy, 11 * z, 0, 7); ctx.fillStyle = '#fff'; ctx.fill(); ctx.strokeStyle = col; ctx.stroke(); }
   }
-  if (ed.drag?.k === 'new') { const [x, y, w, h] = ed.drag.box; ctx.setLineDash([8 * d, 6 * d]); ctx.strokeStyle = '#fff'; ctx.lineWidth = 3 * d; ctx.strokeRect(x, y, w, h); ctx.setLineDash([]); }
+  if (ed.drag?.k === 'new') { const [x, y, w, h] = ed.drag.box; ctx.setLineDash([8 * z, 6 * z]); ctx.strokeStyle = '#fff'; ctx.lineWidth = 3 * z; ctx.strokeRect(x, y, w, h); ctx.setLineDash([]); }
   ctx.setTransform(1, 0, 0, 1, 0, 0);
 }
 function select(b) {
@@ -811,19 +832,23 @@ function select(b) {
 const scr = e => { const d = cv.width / innerWidth; return [e.clientX * d, e.clientY * d]; };
 const pt = e => { const [x, y] = scr(e); return editing ? [(x - vw.ox) / vw.s, (y - vw.oy) / vw.s] : [x, y]; };   // picture coordinates
 let vw = {s: 1, ox: 0, oy: 0};              // editor zoom
-const fingers = new Map(); let pinch = null;
+let pinch = null;
 function clampView() {
   const W = cv.width, H = cv.height;
   vw.s = Math.max(1, Math.min(6, vw.s));
   vw.ox = Math.min(0, Math.max(W - W * vw.s, vw.ox)); vw.oy = Math.min(0, Math.max(H - H * vw.s, vw.oy));
 }
-function pinchStart() {
-  const [a, b] = [...fingers.values()];
-  pinch = {d: Math.hypot(a[0] - b[0], a[1] - b[1]), m: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], v: {...vw}};
-  if (ed?.drag) { if (ed.drag.k === 'move') ed.drag.b.box = ed.drag.start; ed.drag = null; }   // a second finger means zoom, not edit
+const tpos = t => { const d = cv.width / innerWidth; return [t.clientX * d, t.clientY * d]; };
+function undoDrag() {
+  const u = ed?.undo; if (!u) return;
+  Object.assign(ed.path, u.path); if (u.b) u.b.box = u.box; ed.undo = null;
 }
-function pinchMove() {
-  const [a, b] = [...fingers.values()], dd = Math.hypot(a[0] - b[0], a[1] - b[1]), m = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+function pinchStart(a, b) {
+  pinch = {d: Math.hypot(a[0] - b[0], a[1] - b[1]), m: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], v: {...vw}};
+  if (ed?.drag) { undoDrag(); ed.drag = null; }      // a second finger means zoom: undo anything the first finger began
+}
+function pinchMove(a, b) {
+  const dd = Math.hypot(a[0] - b[0], a[1] - b[1]), m = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
   const s = pinch.v.s * dd / (pinch.d || 1), fx = (pinch.m[0] - pinch.v.ox) / pinch.v.s, fy = (pinch.m[1] - pinch.v.oy) / pinch.v.s;
   vw = {s, ox: m[0] - fx * s, oy: m[1] - fy * s}; clampView();
 }
@@ -834,10 +859,9 @@ cv.addEventListener('pointerdown', e => {
     setting.drag = dh < 40 * d && dh <= dz ? 'hood' : dz < 40 * d ? 'hy' : null; return;
   }
   if (!editing) { liveTap(px, py); return; }
+  if (!e.isPrimary || pinch) return;                 // a second finger is for zooming, never for editing
   try { cv.setPointerCapture(e.pointerId); } catch (err) {}
-  fingers.set(e.pointerId, scr(e));
-  if (fingers.size >= 2) { pinchStart(); return; }
-  if (pinch) return;
+  { const b = ed.sel || hitBox(ed.boxes, px, py); ed.undo = {path: {...ed.path}, b, box: b && b.box.slice()}; }
   if (ed.sel) {
     const i = corners(ed.sel).findIndex(([x, y]) => Math.hypot(x - px, y - py) < R);
     if (i >= 0) { ed.drag = {k: 'corner', i, b: ed.sel}; return; }
@@ -858,8 +882,7 @@ cv.addEventListener('pointermove', e => {
     if (setting.drag === 'hood') HOOD = Math.max(HY + 0.15, Math.min(1, y)); else HY = Math.max(0.2, Math.min(HOOD - 0.15, y));
     fitDef(); return;
   }
-  if (editing && fingers.has(e.pointerId)) { fingers.set(e.pointerId, scr(e)); if (pinch && fingers.size >= 2) { pinchMove(); return; } }
-  if (!editing || !ed?.drag || pinch) return;
+  if (!editing || !ed?.drag || pinch || !e.isPrimary) return;
   const [px, py] = pt(e), g = ed.drag, W = cv.width, H = cv.height, p = ed.path;
   const cl = (v, a, b) => Math.max(a, Math.min(b, v));
   if (g.k === 'new') g.box = [Math.min(g.x, px), Math.min(g.y, py), Math.abs(px - g.x), Math.abs(py - g.y)];
@@ -878,15 +901,10 @@ cv.addEventListener('pointermove', e => {
     if (g.h === 'w') { const [x, y] = bez(p, 0.25); p.w = cl((px - x) / W * (H - HY * H) / Math.max(1, y - HY * H), 0.04, 0.45); }
   }
 });
-function fingerUp(e) {
-  fingers.delete(e.pointerId);
-  if (pinch) { if (!fingers.size) pinch = null; return true; }   // finish the zoom before editing again
-  return false;
-}
-cv.addEventListener('pointercancel', e => { fingerUp(e); if (ed) ed.drag = null; });
+cv.addEventListener('pointercancel', () => { if (ed?.drag) { undoDrag(); ed.drag = null; } });
 cv.addEventListener('pointerup', e => {
   if (setting) { setting.drag = null; return; }
-  if (fingerUp(e)) return;
+  if (pinch || !e.isPrimary) return;
   if (!editing || !ed?.drag) return;
   const g = ed.drag; ed.drag = null;
   if (g.k === 'new') {
