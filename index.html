@@ -126,15 +126,34 @@ const src = document.createElement('canvas'), sctx = src.getContext('2d', {willR
 const fz = document.createElement('canvas'), fctx = fz.getContext('2d');           // frozen frame at screen size
 const NAME = {car: 'Car', truck: 'Truck', bus: 'Bus', motorcycle: 'Motorcycle', person: 'Person', 'stop sign': 'Stop sign'};
 const COL = {car: '#ffd23f', truck: '#ff9f43', bus: '#3ee0a0', motorcycle: '#c58bff', person: '#5fd3ff', 'stop sign': '#ff4b4b'};
-const VEH = new Set(Object.keys(NAME));                       // everything the app shows
+const VEH = new Set(Object.keys(NAME));
+const MINS = {'stop sign': 0.3, person: 0.4};
+// ---------- night ----------
+// Dark scenes (mean brightness well below daylight) switch on night mode: the picture the detector sees is
+// brightened (shadows lifted, highlights kept), vehicles are accepted a little fainter, and lane paint counts for more.
+let night = false, nightLvl = null;
+const nc = document.createElement('canvas'), nctx = nc.getContext('2d', {willReadFrequently: true});
+const LUT = new Uint8ClampedArray(256); for (let i = 0; i < 256; i++) LUT[i] = 255 * Math.pow(i / 255, 0.55);
+function checkNight(img) {
+  const d = img.data; let s = 0, n = 0;
+  for (let i = 0; i < d.length; i += 4 * 7) { s += d[i] + d[i + 1] + d[i + 2]; n++; }
+  const m = s / n / 3; nightLvl = nightLvl == null ? m : nightLvl * 0.9 + m * 0.1;
+  if (!night && nightLvl < 50) night = true; else if (night && nightLvl > 65) night = false;   // gap so it doesn't flicker at dusk
+}
+function brighten(c) {
+  nc.width = c.width; nc.height = c.height; nctx.drawImage(c, 0, 0);
+  const im = nctx.getImageData(0, 0, nc.width, nc.height), d = im.data;
+  for (let i = 0; i < d.length; i += 4) { d[i] = LUT[d[i]]; d[i + 1] = LUT[d[i + 1]]; d[i + 2] = LUT[d[i + 2]]; }
+  nctx.putImageData(im, 0, 0); return nc;
+}   // stop signs are rarely mistaken, so take fainter ones                       // everything the app shows
 const SIZE = {car: [1.8, 'w'], truck: [2.5, 'w'], bus: [2.5, 'w'], motorcycle: [0.8, 'w'], person: [1.7, 'h'], 'stop sign': [0.75, 'w']};   // real size in metres, by width or height
 const CAM_H = 1.3;                                            // camera height above the road, metres
 const KEY = 'caroverlay.v4', OLDKEY = 'caroverlay.v3', VER = 5;
 const FX = 'mn050-128-road';   // which recognition model made the saved fingerprints
 // Lines you can set in Settings (shares of screen height): where the horizon is, and where your hood starts.
 const LKEY = 'caroverlay.lines';
-let HY = 0.52, HOOD = 1;
-try { const l = JSON.parse(localStorage.getItem(LKEY) || 'null'); if (l) { HY = l.hy; HOOD = l.hood; } } catch (e) {}
+let HY = 0.52, HOOD = 1, HOODU = 1;   // HOOD: where the path starts now; HOODU: what you set (the dashboard is also found automatically)
+try { const l = JSON.parse(localStorage.getItem(LKEY) || 'null'); if (l) { HY = l.hy; HOOD = HOODU = l.hood; } } catch (e) {}
 const DEF = {bx: 0.5, cx: 0.5, cy: 0.74, ex: 0.5, ey: 0.6, w: 0.2, o1: 0, o2: 0, o3: 0, o4: 0, o5: 0};
 const OK = ['o1', 'o2', 'o3', 'o4', 'o5'];   // sideways nudges at 1/6 … 5/6 of the way along the path
 function fitDef() { DEF.ey = HY + 0.08; DEF.cy = (HOOD + DEF.ey) / 2; }
@@ -458,12 +477,13 @@ function iou(a, b) {
 }
 // Run the detector + your learned labels on one frame (a canvas the size of src). Returns vehicles in screen px.
 async function analyze(canvas, wantEmb) {
-  const raw = await det.detect(canvas, 30, 0.15);
+  const raw = await det.detect(night ? brighten(canvas) : canvas, 30, night ? 0.1 : 0.15);
   const k = cv.width / canvas.width;
   raw.forEach(d => { d.box = d.bbox.map(v => v * k); });
   // strong vehicles first, then faint guesses of any kind that your examples might rescue
-  const strong = raw.filter(d => VEH.has(d.class) && d.score >= 0.5);
-  const faint = raw.filter(d => !(VEH.has(d.class) && d.score >= 0.5) && d.score >= 0.15 && d.bbox[2] * d.bbox[3] > 40);
+  const sure = d => VEH.has(d.class) && d.score >= (MINS[d.class] || (night ? 0.4 : 0.5));
+  const strong = raw.filter(sure);
+  const faint = raw.filter(d => !sure(d) && d.score >= 0.15 && d.bbox[2] * d.bbox[3] > 40);
   const hasMine = mem.ex.some(e => e.u);
   const c = [...strong, ...(hasMine ? faint : faint.filter(d => VEH.has(d.class)))].slice(0, 7);
   let fv = null;
@@ -480,10 +500,30 @@ async function analyze(canvas, wantEmb) {
       if (r.c && r.c !== 'neg' && r.sim > 0.8) { if (cls !== r.c) d.learned = true; cls = r.c; }
     }
     if (!cls) continue;
-    if (d.score < 0.5 && !d.learned && !(d.vec && classify(d.vec).sim > 0.84)) continue;
+    if (d.score < (MINS[cls] || (night ? 0.4 : 0.5)) && !d.learned && !(d.vec && classify(d.vec).sim > 0.84)) continue;
     d.cls = cls; out.push(d);
   }
   return {out, fv, cand: c};
+}
+// Closer looks, every other frame, taking turns: the upper middle-right (stop signs and people far ahead are too small
+// for the detector in the whole frame), then the left and right halves of the road (cars beside you in haze, rain or
+// night glare that the whole-frame look misses).
+const zc = document.createElement('canvas'); zc.width = 400; zc.height = 160;
+let zoomTick = 0;
+const ZONES = [{x: 0.25, y: 0.05, w: 0.75, h: 0.55}, {x: 0, y: 0.3, w: 0.55, h: 0.6}, {x: 0.45, y: 0.3, w: 0.55, h: 0.6}];   // shares of the screen
+async function zoomLook(out, k) {
+  const [vw, vh] = srcSize(); if (!vw) return;
+  const S = ZONES[k % ZONES.length];
+  const sx = crop.sx + S.x * crop.sw, sy = crop.sy + S.y * crop.sh, sw = S.w * crop.sw, sh = S.h * crop.sh;
+  zc.height = Math.round(zc.width * sh / sw);
+  zc.getContext('2d').drawImage(mode === 'image' ? image : vid, sx, sy, sw, sh, 0, 0, zc.width, zc.height);
+  const raw = await det.detect(night ? brighten(zc) : zc, 10, 0.3), W = cv.width, H = cv.height;
+  for (const d of raw) {
+    if (!((d.class === 'stop sign' && d.score >= 0.35) || (d.class === 'person' && d.score >= 0.5) || (['car', 'truck', 'bus'].includes(d.class) && d.score >= 0.55))) continue;   // far cars too
+    const b = d.bbox, box = [(S.x + b[0] / zc.width * S.w) * W, (S.y + b[1] / zc.height * S.h) * H, b[2] / zc.width * S.w * W, b[3] / zc.height * S.h * H];
+    if (out.some(o => iou(o.box, box) > 0.3)) continue;
+    out.push({box, bbox: box, class: d.class, cls: d.class, score: d.score, zoom: true});
+  }
 }
 async function detect() {
   busy = true;
@@ -491,7 +531,14 @@ async function detect() {
     const now = performance.now(), selfDue = now - lastSelf > 1500, frameDue = mem.paths.length && now - lastFrameVec > 400;
     const laneDue = lanes?.conf === 1 && now - lastLane > 3000;
     const {out, fv, cand} = await analyze(src, !!feat && (mem.ex.length || wantVec || selfDue || frameDue || laneDue));
-    try { lanes = findLanes(sctx.getImageData(0, 0, src.width, src.height), out, lanes); } catch (e) { lanes = null; }
+    try {
+      const im = sctx.getImageData(0, 0, src.width, src.height);
+      if (!setting) updateHood(im);
+      checkNight(im);
+      lanes = findLanes(im, out, lanes);
+      freeSp = freeSpace(im, out, Math.min(im.height - 2, Math.round(HOOD * im.height) - 2), horizon());
+    } catch (e) { lanes = null; freeSp = null; }
+    if (++zoomTick % 2 === 0) await zoomLook(out, zoomTick / 2);
     if (fv) { frameVec = fv; lastFrameVec = now; wantVec = false; }
     // ---- learning on its own while the app is open (your frozen-frame teaching always counts more) ----
     if (selfDue) {         // a clear, confident detection: keep it as an example
@@ -501,14 +548,17 @@ async function detect() {
     // a faint guess right where a car you've been seeing clearly is now (it's pulling away): that's still the car,
     // so keep showing it and learn what it looks like when small and far
     for (const d of cand) {
-      if (out.includes(d) || !d.vec) continue;
+      if (out.includes(d)) continue;
+      const z = tracks.find(t => t.zoom && VEH.has(t.cls) && iou(t.target, d.box) > 0.4 && !out.some(o => iou(o.box, d.box) > 0.3));
+      if (z) { d.cls = z.cls; d.learned = true; d.zoom = true; d.score = Math.max(d.score, z.score * 0.8); out.push(d); continue; }   // the faint whole-frame guess keeps a car the closer look found
+      if (!d.vec) continue;
       const t = tracks.find(t => (t.sure || 0) >= 3 && !t.miss && iou(t.target, d.box) > 0.3 && !out.some(o => iou(o.box, d.box) > 0.3));
       if (!t) continue;
       d.cls = t.cls; d.learned = true; d.score = Math.max(d.score, t.score * 0.8); out.push(d);
       if (now - lastFar > 1000 && !mem.ex.some(e => cos(e.v, d.vec) > 0.97)) { mem.ex.push({c: t.cls, u: 0, v: d.vec}); lastFar = now; dirty = true; }
     }
     track(out);
-    if (!editing) { const p = lanePath(predictPath(frameVec)); for (const k in DEF) path[k] += (p[k] - path[k]) * 0.5; }
+    if (!editing) { const p = freePath(lanePath(predictPath(frameVec)), freeSp, (1 - (lanes?.conf || 0)) * (night ? 0.5 : 1)); for (const k in DEF) path[k] += (p[k] - path[k]) * 0.5; }
     // clear lane lines on both sides: remember how the path runs on this kind of road, for when the paint is worn
     if (laneDue && fv && lanes?.conf === 1 && !blocker) {
       const p = lanePath(predictPath(fv)), auto = mem.paths.filter(x => x.a);
@@ -528,6 +578,7 @@ function track(out) {
     let bi = -1, bv = 0.25;
     tracks.forEach((t, i) => { if (!used.has(i)) { const v = iou(t.target, d.box); if (v > bv) { bv = v; bi = i; } } });
     const fields = {target: d.box, score: d.score, learned: d.learned, miss: 0};
+    if (d.zoom) fields.zoom = 1; else if (!d.learned) fields.zoom = 0;
     let t;
     if (bi >= 0) { t = tracks[bi]; used.add(bi); Object.assign(t, fields); if (d.vec) t.vec = d.vec; }
     else { t = {box: d.box.slice(), vec: d.vec, votes: {}, ...fields}; tracks.push(t); used.add(tracks.length - 1); }
@@ -537,7 +588,7 @@ function track(out) {
     t.cls = Object.keys(t.votes).reduce((a, b) => t.votes[a] >= t.votes[b] ? a : b);
   }
   tracks.forEach((t, i) => { if (!used.has(i)) t.miss++; });
-  tracks = tracks.filter(t => t.miss < 3);
+  tracks = tracks.filter(t => t.miss < (t.zoom ? 7 : 3));   // a closer look only comes round every 6 frames
   dets = tracks;
 }
 
@@ -576,11 +627,12 @@ function blockT(p, list = dets) {
       const m = dist(o); if (!(m < 60)) continue;
       const [x, , w] = o.box, [ex] = bez(p, 1), near = Math.abs(x + w / 2 - ex) < cv.width * 0.45;
       if (!near) continue;
-      t = tAtY(p, Math.min(HOOD * H - 2, HY * H + f * CAM_H / m));
+      t = tAtY(p, Math.min(HOOD * H - 2, horizon() * H + f * CAM_H / m));
     } else {
       const [, y, , h] = o.box, by = y + h;
       const need = o.cls === 'person' || o.cls === 'motorcycle' ? Math.min(T, 0.12) : T;   // narrow, so any real overlap counts
-      if (by <= HY * H || overlap(p, o.box) < need) continue;
+      const wide = o.cls === 'person' ? [o.box[0] - o.box[2] * 0.6, y, o.box[2] * 2.2, h] : o.box;   // people may step into the way
+      if (by <= horizon() * H || overlap(p, wide) < need) continue;
       const gh = o.cls === 'person' ? h * 0.5 : h;
       t = tAtY(p, Math.min(HOOD * H - 2, by + G * gh));
     }
@@ -628,7 +680,7 @@ function laneEvidence(img, y0, y1, vy) {
   for (let y = Math.max(0, y0); y <= y1; y++) {
     const o = y * w * 4; let m = 0;
     for (let x = 0; x < w; x++) { const i = o + x * 4, r = d[i], G = d[i + 1], B = d[i + 2]; g[x] = 0.3 * r + 0.59 * G + 0.11 * B + Math.max(0, (r + G) / 2 - B) * 0.8; sat[x] = Math.max(r, G, B) - Math.min(r, G, B); m += g[x]; }
-    const EG = Math.max(1, Math.min(1.6, 120 / (m / w + 1)));   // dim light: paint has less contrast, so count it more
+    const EG = Math.max(1, Math.min(night ? 2.5 : 1.6, (night ? 140 : 120) / (m / w + 1)));   // dim light: paint has less contrast, so count it more
     const k = Math.max(2, Math.round(w * 0.022 * Math.max(0, (y - vy) / Math.max(1, y1 - vy))) + 1);
     for (let x = k; x < w - k; x++) {
       const a = g[x - k], b = g[x + k], v = g[x];
@@ -668,11 +720,15 @@ function bestPair(E, M, w, L, pv, step) {
   const hi = pv ? [Math.max(L.vx + 0.04 * w, pv.xr - 0.18 * w), pv.xr + 0.18 * w] : [L.vx + 0.15 * dep * laneRatio, L.vx + 1.2 * dep * laneRatio];
   const PL = profile(E, M, w, L, lo[0], lo[1], st, step), PR = profile(E, M, w, L, hi[0], hi[1], st, step);
   let best = null;
-  const cons = (xl, xr) => -0.5 * Math.abs(Math.log((xr - xl) / W0)) - (pv ? (Math.abs(xl - pv.xl) + Math.abs(xr - pv.xr)) / w * 0.8 : 0);
-  for (const l of PL) for (const r of PR) { if ((r.x - l.x) / W0 < 0.6 || (r.x - l.x) / W0 > 1.6) continue;   // one lane, never the whole highway
-    const J = l.s + r.s + cons(l.x, r.x); if (!best || J > best.J) best = {J, xl: l.x, xr: r.x, sl: l.s, sr: r.s}; }
-  for (const l of PL) { const xr = l.x + W0, J = l.s + 0.06 + cons(l.x, xr) - 0.1; if (!best || J > best.J) best = {J, xl: l.x, xr, sl: l.s, sr: 0}; }
-  for (const r of PR) { const xl = r.x - W0, J = r.s + 0.06 + cons(xl, r.x) - 0.1; if (!best || J > best.J) best = {J, xl, xr: r.x, sl: 0, sr: r.s}; }
+  const cons = (xl, xr) => -0.35 * Math.abs(Math.log((xr - xl) / W0)) - (pv ? (Math.abs(xl - pv.xl) + Math.abs(xr - pv.xr)) / w * 0.8 : 0);
+  // your lane = the nearest lines on each side: a clear line between a candidate and the centre means it's a lane too far
+  // the phone looks down its own lane: a pair whose middle is far off to one side is the shoulder or the next lane
+  const side = (xl, xr) => 0.8 * Math.max(0, Math.abs((xl + xr) / 2 - L.vx) / (xr - xl) - 0.35);
+  const inner = (P, c, x) => P.some(q => q !== c && q.s >= Math.max(0.15, c.s * 0.5) && (x < L.vx ? q.x > x && q.x < L.vx : q.x < x && q.x > L.vx)) ? 0.25 : 0;
+  for (const l of PL) for (const r of PR) { if ((r.x - l.x) / W0 < 0.5 || (r.x - l.x) / W0 > 1.8) continue;   // one lane, never the whole highway
+    const J = l.s + r.s + cons(l.x, r.x) - inner(PL, l, l.x) - inner(PR, r, r.x) - side(l.x, r.x); if (!best || J > best.J) best = {J, xl: l.x, xr: r.x, sl: l.s, sr: r.s}; }
+  for (const l of PL) { const xr = l.x + W0, J = l.s + 0.06 + cons(l.x, xr) - 0.1 - side(l.x, xr); if (!best || J > best.J) best = {J, xl: l.x, xr, sl: l.s, sr: 0}; }
+  for (const r of PR) { const xl = r.x - W0, J = r.s + 0.06 + cons(xl, r.x) - 0.1 - side(xl, r.x); if (!best || J > best.J) best = {J, xl, xr: r.x, sl: 0, sr: r.s}; }
   return best;
 }
 function findLanes(img, boxes, prev) {
@@ -705,16 +761,19 @@ function findLanes(img, boxes, prev) {
   };
   let r = null;
   if (pv) r = run(pv.vy, 0.03 * h, pv.vx, 0.05 * w, 5, 7, 1);
-  if (pv && r && ++laneTick % 10 === 0) {        // every so often look again from scratch, in case tracking settled on the wrong thing
-    const keep = pv; pv = null; const g = run(laneHZ() * h, 0.06 * h, w * laneVx, 0.2 * w, 7, 9, 2); pv = keep;
-    if (g && g.J > r.J + 0.12) { r = g; pv = null; }
+  // a lane that doesn't contain the straight-ahead point can't be yours (it's the shoulder or the next lane over)
+  const ax = w * laneVx, odd = q => ax < q.xl + 0.03 * w || ax > q.xr - 0.03 * w || Math.abs(q.vx - ax) > 0.08 * w;
+  let force = false;
+  if (pv && r && (++laneTick % 10 === 0 || odd(r))) {        // every so often look again from scratch, in case tracking settled on the wrong thing
+    const keep = pv; pv = null; const g = run(laneHZ() * h, 0.06 * h, ax, 0.2 * w, 7, 9, 2); pv = keep;
+    if (g && g.J > r.J + 0.12) { force = odd(r) && !odd(g); r = g; pv = null; }   // stuck on the wrong lane: move straight away
   }
   if (!r || Math.max(r.sl, r.sr) < 0.15) { pv = null; r = run(laneHZ() * h, (HZ == null ? 0.12 : 0.06) * h, w * laneVx, 0.2 * w, 9, 11, 2); }
   const q = s => Math.max(0, Math.min(1, (s - 0.12) / 0.18));
   const conf = r ? (r.sl && r.sr ? Math.min(q(r.sl), q(r.sr)) : 0.5 * q(r.sl || r.sr)) : 0;
   if (!r || conf < 0.15) { if (prev && (prev.miss || 0) < 4) return {...prev, miss: (prev.miss || 0) + 1, conf: prev.conf * 0.7}; return null; }
   let out = {w, h, yb, vx: r.vx, vy: r.vy, xl: r.xl, xr: r.xr, c: r.c, sl: r.sl, sr: r.sr, conf, miss: 0};
-  if (prev && prev.w === w && prev.yb === yb) {
+  if (prev && prev.w === w && prev.yb === yb && !force) {
     const near = (a, b) => Math.abs(a.xl - b.xl) < 0.12 * w && Math.abs(a.xr - b.xr) < 0.12 * w && Math.abs(a.vy - b.vy) < 0.06 * h;
     if (near(prev, out)) { const f = 0.5; for (const k of ['vx', 'vy', 'xl', 'xr', 'c']) out[k] = prev[k] + (out[k] - prev[k]) * f; }
     else if (!(prev.pend && near(prev.pend, out)) && (prev.miss || 0) < 4) {   // a sudden jump must show up twice in a row before the lines move
@@ -723,7 +782,7 @@ function findLanes(img, boxes, prev) {
   }
   if (r.sl && r.sr && conf > 0.5) laneRatio = Math.max(1.8, Math.min(4, laneRatio + ((out.xr - out.xl) / (yb - out.vy) - laneRatio) * 0.05));   // learn this road's lane width
   if (conf > 0.8 && r.sl > 0.25 && r.sr > 0.25) {   // remember where this phone's horizon and straight-ahead are, across visits
-    HZ = HZ == null ? out.vy / h : HZ + (out.vy / h - HZ) * 0.03; laneVx += (out.vx / w - laneVx) * 0.03;
+    HZ = HZ == null ? out.vy / h : HZ + (out.vy / h - HZ) * 0.03; if (out.sl && out.sr && conf > 0.5) laneVx += (out.vx / w - laneVx) * 0.03;   // straight-ahead only learns from a clear lane
     const t = Date.now(); if (t - lastLaneSave > 5000) { lastLaneSave = t; try { localStorage.setItem(LANEKEY, JSON.stringify({ratio: laneRatio, vx: laneVx, hz: HZ})); } catch (e) {} }
   }
   return out;
@@ -772,6 +831,83 @@ function drawLanes(La, lw) {
   }
   ctx.setLineDash([]); ctx.globalAlpha = 1;
 }
+// ---------- free road ahead (no paint: parking lots, driveways) ----------
+// Grows the drivable area up from just above the hood, using the road's own colour there: grass, curbs, hedges and
+// car boxes stop it. The path then follows the middle of that space and ends where the space ends.
+let roadRef = null;
+function autoHood(img) {             // the dashboard/hood's top edge: a bright-above/dark-below edge across most of the width
+  const w = img.width, h = img.height, d = img.data, L = (x, y) => { const i = (y * w + x) * 4; return d[i] + d[i + 1] + d[i + 2]; };
+  for (let y = Math.floor(h * 0.7); y < h - 4; y++) {     // the highest such edge: below it is all dashboard
+    let c = 0; for (let x = 0; x < w; x += 2) if (L(x, y - 3) - L(x, y + 3) > 30) c++;
+    if (c / (w / 2) >= 0.55) return (y + 2) / h;
+  }
+  return 1;
+}
+function freeSpace(img, boxes, yb, hz) {
+  const w = img.width, h = img.height, d = img.data, kb = w / cv.width;
+  const M = new Uint8Array(w * h);
+  for (const o of boxes) { if (o.miss || o.cls === 'stop sign') continue; const b = o.target || o.box;
+    const x0 = Math.max(0, Math.floor(b[0] * kb)), x1 = Math.min(w - 1, Math.ceil((b[0] + b[2]) * kb)), y1 = Math.min(h - 1, Math.ceil((b[1] + b[3]) * kb));
+    for (let y = Math.max(0, Math.floor(b[1] * kb)); y <= y1; y++) M.fill(1, y * w + x0, y * w + x1 + 1); }
+  // reference colour: middle of the strip just above the hood
+  const S = [];
+  for (let y = yb - 6; y <= yb - 2; y++) for (let x = Math.round(w * 0.4); x <= Math.round(w * 0.6); x += 2) { const i = (y * w + x) * 4; S.push([d[i], d[i + 1], d[i + 2]]); }
+  S.sort((a, b) => (a[0] + a[1] + a[2]) - (b[0] + b[1] + b[2]));
+  const mid = S.slice(Math.floor(S.length * 0.2), Math.ceil(S.length * 0.8)), ref = [0, 1, 2].map(k => mid.reduce((s, p) => s + p[k], 0) / mid.length);
+  roadRef = roadRef ? roadRef.map((v, k) => v + (ref[k] - v) * 0.3) : ref;
+  const [rr, rg, rb] = roadRef, rl = (rr + rg + rb) / 3 + 1;
+  const ok = (x, y) => { const j = y * w + x; if (M[j]) return false; const i = j * 4, r = d[i], g = d[i + 1], b = d[i + 2], l = (r + g + b) / 3 + 1, q = l / rl;
+    if (q < 0.55 || q > 1.6) return false;
+    return Math.abs((r - g) / l - (rr - rg) / rl) < 0.12 && Math.abs((b - g) / l - (rb - rg) / rl) < 0.14; };
+  const rows = []; let c = Math.round(w / 2), top = yb;
+  const yTop = Math.max(2, Math.round(hz * h) + 1);
+  for (let y = yb - 1; y > yTop; y--) {
+    let x = c;
+    if (!ok(x, y)) { let f = -1; for (let k = 1; k < w * 0.08 && f < 0; k++) { if (c - k >= 0 && ok(c - k, y)) f = c - k; else if (c + k < w && ok(c + k, y)) f = c + k; } if (f < 0) break; x = f; }
+    let l = x, r = x, gap = 0;
+    for (let k = x - 1; k >= 0; k--) { if (ok(k, y)) { l = k; gap = 0; } else if (++gap > 3) break; }
+    gap = 0; for (let k = x + 1; k < w; k++) { if (ok(k, y)) { r = k; gap = 0; } else if (++gap > 3) break; }
+    const minW = Math.max(3, w * 0.5 * (y - hz * h) / (yb - hz * h) * 0.25);
+    if (r - l < minW) break;
+    const nc = (l + r) / 2; c = Math.round(c + Math.max(-2, Math.min(2, nc - c)));
+    rows.push([y, l, r, c]); top = y;
+  }
+  return rows.length > (yb - yTop) * 0.15 ? {rows, top, yb, w, h} : null;
+}
+const hoodHist = [];
+function updateHood(img) {             // median of recent readings, so a curb passing by can't move it
+  hoodHist.push(autoHood(img)); if (hoodHist.length > 9) hoodHist.shift();
+  const m = [...hoodHist].sort((a, b) => a - b)[hoodHist.length >> 1];
+  const want = Math.min(HOODU, m);
+  if (Math.abs(want - HOOD) > 0.015) { HOOD = Math.round(want * 100) / 100; fitDef(); }
+}
+function solve3(A, b) {   // 3×3 linear system by Cramer's rule
+  const D = M => M[0][0] * (M[1][1] * M[2][2] - M[1][2] * M[2][1]) - M[0][1] * (M[1][0] * M[2][2] - M[1][2] * M[2][0]) + M[0][2] * (M[1][0] * M[2][1] - M[1][1] * M[2][0]);
+  const d = D(A); if (Math.abs(d) < 1e-9) return null;
+  return [0, 1, 2].map(j => D(A.map((r, i) => r.map((v, k) => k === j ? b[i] : v))) / d);
+}
+// Path through the free space: follows its middle (so it bends with the aisle) and ends where the space ends.
+function freePath(p, F, weight) {
+  if (!F || weight <= 0) return p;
+  const W = cv.width, H = cv.height, k = W / F.w;
+  let S = [0, 0, 0, 0, 0], T = [0, 0, 0];   // fit centre x = a + b·t + c·t² over t = (yb - y)/(yb - top)
+  const span = Math.max(1, F.yb - F.top);
+  for (const [y, , , c] of F.rows) { const t = (F.yb - y) / span; let q = 1; for (let i = 0; i < 5; i++) { S[i] += q; if (i < 3) T[i] += q * c; q *= t; } }
+  const r = solve3([[S[0], S[1], S[2]], [S[1], S[2], S[3]], [S[2], S[3], S[4]]], T); if (!r) return p;
+  const cx = t => (r[0] + r[1] * t + r[2] * t * t) * k;
+  const eY = Math.max(horizon() + 0.03, (F.top * k) / H + 0.01), y0 = HOOD * H, y1 = eY * H;
+  const X = t => { const y = (y0 + (y1 - y0) * t) / k; return cx(Math.max(0, Math.min(1, (F.yb - y) / span))); };
+  const q = {...p, ey: Math.max(p.ey, eY), cy: (HOOD + eY) / 2}, x0 = X(0), x1 = X(1);
+  q.ey = eY; q.bx = x0 / W; q.ex = x1 / W; q.cx = (2 * X(0.5) - (x0 + x1) / 2) / W;
+  for (const key of OK) q[key] = 0;
+  OK.forEach((key, i) => { const t = (i + 1) / 6; q[key] = Math.max(-0.5, Math.min(0.5, (X(t) - bez0(q, t)[0]) / W)); });
+  const row0 = F.rows[0]; if (row0) q.w = Math.min(p.w, 0.42 * (row0[2] - row0[1]) * k / W * (H - horizon() * H) / Math.max(1, y0 - horizon() * H));
+  const out = {...p};
+  for (const key of ['bx', 'cx', 'cy', 'ex', 'ey', 'w', ...OK]) out[key] = p[key] + (q[key] - p[key]) * weight;
+  return out;
+}
+let freeSp = null;
+
 // ---------- drawing ----------
 function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect ? ctx.roundRect(x, y, w, h, r) : ctx.rect(x, y, w, h); }
 function label(x, y, t, col, d) {
@@ -794,7 +930,7 @@ function drawBoxes() {
   }
   ctx.globalAlpha = 1;
 }
-let lastCount = -1;
+let lastCount = -1, lastNight = false;
 function loop() {
   if (!running) return;
   requestAnimationFrame(loop);
@@ -804,13 +940,13 @@ function loop() {
   if (!busy && !(mode === 'image' && image.done) && grab()) { detect(); if (mode === 'image') image.done = true; }
   if (mode === 'image') { if (!image?.naturalWidth) return; ctx.drawImage(image, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, cv.width, cv.height); }
   else ctx.clearRect(0, 0, cv.width, cv.height);
-  if (showPath) { laneShow = smoothShow(laneShow, lanes); drawLanes(laneShow, 3 * cv.width / innerWidth); pathShow = pathShow ? Object.fromEntries(Object.keys(path).map(k => [k, pathShow[k] + (path[k] - pathShow[k]) * 0.25])) : {...path};
+  if (showPath) { laneShow = smoothShow(laneShow, lanes?.conf >= 0.45 && lanes.sl && lanes.sr ? lanes : null); drawLanes(laneShow, 3 * cv.width / innerWidth); pathShow = pathShow ? Object.fromEntries(Object.keys(path).map(k => [k, pathShow[k] + (path[k] - pathShow[k]) * 0.25])) : {...path};
     pathT += (blockT(pathShow) - pathT) * 0.35; drawPath(pathShow, pathT); } else blocker = null;
   drawBoxes();
   if (showPath) drawAhead(pathShow || path, pathT);
   if (setting) drawLines();
   const n = dets.filter(t => !t.miss).length;
-  if (n !== lastCount) { lastCount = n; $('count').innerHTML = `<b>${n}</b> detected`; }
+  if (n !== lastCount || night !== lastNight) { lastCount = n; lastNight = night; $('count').innerHTML = `<b>${n}</b> detected${night ? ' · 🌙 Night' : ''}`; }
   $('fps').textContent = mode === 'image' ? 'photo' : `${fpsS.toFixed(0)} fps`;
 }
 
@@ -823,10 +959,10 @@ $('gear').onclick = () => {
 };
 $('lineDone').onclick = () => {
   setting = null; $('sbar').style.display = 'none'; $('mbar').style.display = 'flex'; hint('');
-  try { localStorage.setItem(LKEY, JSON.stringify({hy: HY, hood: HOOD})); } catch (e) {}
+  try { localStorage.setItem(LKEY, JSON.stringify({hy: HY, hood: HOODU})); } catch (e) {}
   fitDef(); path = baseShape();
 };
-$('lineReset').onclick = () => { HY = 0.52; HOOD = 1; fitDef(); };
+$('lineReset').onclick = () => { HY = 0.52; HOOD = HOODU = 1; fitDef(); };
 function drawLines() {
   const W = cv.width, H = cv.height, d = W / innerWidth;
   ctx.fillStyle = 'rgba(255,140,40,.25)'; ctx.fillRect(0, HOOD * H, W, H - HOOD * H);
@@ -1066,7 +1202,7 @@ cv.addEventListener('pointerdown', e => {
 cv.addEventListener('pointermove', e => {
   if (setting?.drag) {
     const y = pt(e)[1] / cv.height;
-    if (setting.drag === 'hood') HOOD = Math.max(HY + 0.15, Math.min(1, y)); else HY = Math.max(0.2, Math.min(HOOD - 0.15, y));
+    if (setting.drag === 'hood') HOOD = HOODU = Math.max(HY + 0.15, Math.min(1, y)); else HY = Math.max(0.2, Math.min(HOOD - 0.15, y));
     fitDef(); return;
   }
   if (!editing || !ed?.drag || pinch || !e.isPrimary) return;
@@ -1233,13 +1369,24 @@ addEventListener('error', e => report('Error: ' + e.message));
 addEventListener('unhandledrejection', e => report('Error: ' + (e.reason?.message || e.reason)));
 $('homeStatus').onclick = () => { if (!loading && !det) models().catch(() => {}); };
 if (location.hash === '#dbg') window.dbg = {   // test hook: run one picture through detection + lanes, keeping lane memory
-  async step(img) {
+  async step(img, render) {
+    if (src.width !== 320) resize();
+    image = img; mode = 'image'; if (!path) { fitDef(); path = baseShape(); }
+    grab(); await detect();
+    if (!render) return {lanes: lanes && JSON.parse(JSON.stringify(lanes)), boxes: dets.map(o => o.target.map(v => v * src.width / cv.width)), hy: HY, hood: HOOD, w: src.width, h: src.height};
+    for (const o of dets) o.box = o.target.slice();
+    pathShow = path; pathT = blockT(path); laneShow = lanes?.conf >= 0.45 && lanes.sl && lanes.sr ? lanes : null;
+    ctx.drawImage(img, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, cv.width, cv.height);
+    const d = cv.width / innerWidth; drawLanes(laneShow, 3 * d); drawPath(path, pathT); drawBoxes(); drawAhead(path, pathT);
+    return cv.toDataURL('image/jpeg', 0.7);
+  },
+  async raw(img) {
+    if (src.width !== 320) resize();
     const W = cv.width, H = cv.height, s = Math.max(W / img.naturalWidth, H / img.naturalHeight), sw = W / s, sh = H / s;
     sctx.drawImage(img, (img.naturalWidth - sw) / 2, (img.naturalHeight - sh) / 2, sw, sh, 0, 0, src.width, src.height);
-    const {out} = await analyze(src, false);
-    lanes = findLanes(sctx.getImageData(0, 0, src.width, src.height), out, lanes);
-    return {lanes: lanes && JSON.parse(JSON.stringify(lanes)), boxes: out.map(o => o.box.map(v => v * src.width / W)), hy: HY, hood: HOOD, w: src.width, h: src.height};
+    return (await det.detect(src, 30, 0.1)).map(d => d.class + ':' + d.score.toFixed(2) + '@' + d.bbox.map(Math.round).join(','));
   },
+  state() { return JSON.stringify({l: lanes && {conf: lanes.conf, sl: lanes.sl, sr: lanes.sr, xl: lanes.xl, xr: lanes.xr, vx: lanes.vx, vy: lanes.vy, w: lanes.w, h: lanes.h}, path, hood: HOOD, night, nightLvl, fs: freeSp && freeSp.rows.length}); },
   reset() { lanes = null; },
 };
 try { navigator.serviceWorker?.register('sw.js'); } catch (e) {}
