@@ -41,11 +41,13 @@ ol li{margin:4px 0}
 .hud .r{display:flex;gap:8px;align-items:center}
 .pill{background:rgba(7,16,31,.72);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);border-radius:999px;padding:6px 12px;font-size:14px;font-weight:600}
 .pill b{color:var(--car)}
+#gear{pointer-events:auto;width:44px;height:44px;min-height:44px;padding:0;border-radius:50%;background:rgba(7,16,31,.8)}#gear svg{width:22px;height:22px}
 #snap{pointer-events:auto;touch-action:none;-webkit-touch-callout:none;width:52px;height:52px;min-height:52px;padding:0;border-radius:50%;background:rgba(7,16,31,.8);border:2px solid #fff}
 #snap svg{width:26px;height:26px}
 .bar{position:absolute;left:0;right:0;bottom:0;padding:10px 12px calc(env(safe-area-inset-bottom) + 12px);display:flex;gap:8px;justify-content:center;flex-wrap:wrap;background:linear-gradient(transparent,rgba(0,0,0,.7))}
 .bar button{background:rgba(22,35,61,.9);flex:1;max-width:140px;font-size:15px;padding:8px 6px;white-space:nowrap}
-#ebar,#lbar{display:none}
+#ebar,#lbar,#sbar{display:none}
+#sbar{top:calc(env(safe-area-inset-top) + 130px);bottom:auto;background:none}
 #lbar button[data-c=car]{border-color:var(--car)}#lbar button[data-c=truck]{border-color:var(--truck)}#lbar button[data-c=bus]{border-color:var(--bus)}#lbar button[data-c=del]{border-color:var(--bad);color:#ffc4c0}
 #lbar button.on{background:#fff;color:#111}
 #save{background:var(--blue);border-color:var(--blue)}
@@ -86,6 +88,7 @@ ol li{margin:4px 0}
    <li>While frozen: drag on empty space to draw a box, tap a box to make it Car, Truck or Bus or delete it, drag its corners to fit. Drag the blue dots to make the path longer, curve it with the lane, or change its width.</li>
    <li>Tap Save and it learns from that frame: your labels, the cars it missed, and how the path should look in scenes like it.</li>
    <li>It also saves its own confident detections as it goes. Everything stays on this phone. Use Export to keep a copy.</li>
+   <li>If your hood shows at the bottom of the picture, tap the lines button next to the camera button and drag the orange line to where the hood starts, so the path begins above it.</li>
    <li>To use it like an app, tap Share in Safari, then Add to Home Screen.</li>
   </ol>
   <p class="note" id="stats"></p>
@@ -99,6 +102,7 @@ ol li{margin:4px 0}
  <canvas id="cv"></canvas>
  <div id="err"><span id="errTxt"></span><button id="errX" aria-label="Close">×</button></div>
  <div class="hud"><span class="pill" id="count"><b>0</b> vehicles</span><span class="r"><span class="pill" id="fps">– fps</span>
+  <button id="gear" aria-label="Settings: hood and horizon lines"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><path d="M3 15h18M3 9h18" stroke-dasharray="3 2"/></svg></button>
   <button id="snap" aria-label="Freeze frame to teach"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linejoin="round"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg></button></span></div>
  <div id="holdc"></div>
  <div id="hint">Tap the camera button to freeze and teach</div>
@@ -106,6 +110,7 @@ ol li{margin:4px 0}
  <div id="toast"><span id="toastTxt"></span><button id="undo">Undo</button></div>
  <div class="bar" id="mbar"><button id="back">Back</button><button id="pause">Pause</button><button id="pathBtn">Path on</button></div>
  <div class="bar" id="lbar"><button data-c="car">Car</button><button data-c="truck">Truck</button><button data-c="bus">Bus</button><button data-c="del">Delete</button></div>
+ <div class="bar" id="sbar"><button id="lineReset">Reset lines</button><button id="lineDone" class="primary">Done</button></div>
  <div class="bar" id="ebar"><button id="cancel">Cancel</button><button id="skip">Skip</button><button id="resetPath">Reset</button><button id="save">Save</button></div>
 </section>
 
@@ -120,8 +125,13 @@ const fz = document.createElement('canvas'), fctx = fz.getContext('2d');        
 const NAME = {car: 'Car', truck: 'Truck', bus: 'Bus'}, COL = {car: '#ffd23f', truck: '#ff9f43', bus: '#3ee0a0'};
 const VEH = new Set(['car', 'truck', 'bus']);
 const KEY = 'caroverlay.v3', OLDKEY = 'caroverlay.v2', VER = 4;
-const HY = 0.52;                                                                // horizon, as a share of screen height
-const DEF = {bx: 0.5, cx: 0.5, cy: 0.74, ex: 0.5, ey: 0.6, w: 0.2};               // default path (screen shares)
+// Lines you can set in Settings (shares of screen height): where the horizon is, and where your hood starts.
+const LKEY = 'caroverlay.lines';
+let HY = 0.52, HOOD = 1;
+try { const l = JSON.parse(localStorage.getItem(LKEY) || 'null'); if (l) { HY = l.hy; HOOD = l.hood; } } catch (e) {}
+const DEF = {bx: 0.5, cx: 0.5, cy: 0.74, ex: 0.5, ey: 0.6, w: 0.2};
+function fitDef() { DEF.ey = HY + 0.08; DEF.cy = (HOOD + DEF.ey) / 2; }
+fitDef();               // default path (screen shares)
 let det = null, feat = null, stream = null, image = null, mode = null;
 let running = false, paused = false, busy = false, showPath = true, editing = false;
 let dets = [], tracks = [], lastT = 0, fpsS = 0, lastSelf = 0, lastSave = 0, lastUndo = null, wantVec = false;
@@ -420,7 +430,7 @@ function track(out) {
 
 // ---------- path geometry ----------
 function bez(p, t) {
-  const W = cv.width, H = cv.height, a = [p.bx * W, H], c = [p.cx * W, p.cy * H], e = [p.ex * W, p.ey * H], u = 1 - t;
+  const W = cv.width, H = cv.height, a = [p.bx * W, HOOD * H], c = [p.cx * W, p.cy * H], e = [p.ex * W, Math.max(p.ey, HY + 0.02) * H], u = 1 - t;
   return [u * u * a[0] + 2 * u * t * c[0] + t * t * e[0], u * u * a[1] + 2 * u * t * c[1] + t * t * e[1]];
 }
 function halfAt(p, y) { const H = cv.height, hy = HY * H; return p.w * cv.width * Math.max(0.06, (y - hy) / (H - hy)); }
@@ -439,7 +449,7 @@ function blockT(p, list = dets) {  // where the path stops: your learned gap bef
     if (o.miss) continue;
     const [, y, , h] = o.box, by = y + h;
     if (by <= HY * H || overlap(p, o.box) < T) continue;
-    const t = tAtY(p, Math.min(H * 0.98, by + G * h));
+    const t = tAtY(p, Math.min(HOOD * H - 2, by + G * h));
     if (t < end) { end = t; who = o; }
   }
   blocker = who;
@@ -484,17 +494,42 @@ function loop() {
   requestAnimationFrame(loop);
   if (editing) { drawEditor(); return; }
   if (mode === 'video' && !stream && !paused && vid.paused && vid.readyState >= 2) vid.play().catch(() => {});
-  if (!det || (paused && mode !== 'image')) return;
+  if (!det || (paused && mode !== 'image' && !setting)) return;
   if (!busy && !(mode === 'image' && image.done) && grab()) { detect(); if (mode === 'image') image.done = true; }
   if (mode === 'image') { if (!image?.naturalWidth) return; ctx.drawImage(image, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, cv.width, cv.height); }
   else ctx.clearRect(0, 0, cv.width, cv.height);
   if (showPath) { pathT += (blockT(path) - pathT) * 0.35; drawPath(path, pathT); } else blocker = null;
   drawBoxes();
+  if (setting) drawLines();
   const n = dets.filter(t => !t.miss).length;
   if (n !== lastCount) { lastCount = n; $('count').innerHTML = `<b>${n}</b> ${n === 1 ? 'vehicle' : 'vehicles'}`; }
   $('fps').textContent = mode === 'image' ? 'photo' : `${fpsS.toFixed(0)} fps`;
 }
 
+// ---------- settings: hood and horizon lines ----------
+let setting = null;
+$('gear').onclick = () => {
+  if (editing) return;
+  setting = {drag: null}; $('mbar').style.display = 'none'; $('sbar').style.display = 'flex';
+  hint('Drag the orange line to where your hood starts, and the white dashed line to the horizon. The path runs between them.');
+};
+$('lineDone').onclick = () => {
+  setting = null; $('sbar').style.display = 'none'; $('mbar').style.display = 'flex'; hint('');
+  try { localStorage.setItem(LKEY, JSON.stringify({hy: HY, hood: HOOD})); } catch (e) {}
+  fitDef(); path = baseShape();
+};
+$('lineReset').onclick = () => { HY = 0.52; HOOD = 1; fitDef(); };
+function drawLines() {
+  const W = cv.width, H = cv.height, d = W / innerWidth;
+  ctx.fillStyle = 'rgba(255,140,40,.25)'; ctx.fillRect(0, HOOD * H, W, H - HOOD * H);
+  const line = (y, col, dash, txt) => {
+    ctx.setLineDash(dash); ctx.strokeStyle = col; ctx.lineWidth = 4 * d; ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); ctx.setLineDash([]);
+    ctx.beginPath(); ctx.arc(W / 2, y, 16 * d, 0, 7); ctx.fillStyle = col; ctx.fill();
+    label(24 * d, y - 6 * d, txt, col, d);
+  };
+  line(HY * H, '#ffffff', [12 * d, 8 * d], 'Horizon');
+  line(Math.min(HOOD * H, H - 3 * d), '#ff9f43', [], 'Hood starts here (path begins above it)');
+}
 // ---------- live tap: quick "not a vehicle" ----------
 function hitBox(list, px, py) {
   return list.filter(o => { const [x, y, w, h] = o.box; return px >= x && px <= x + w && py >= y && py <= y + h; })
@@ -518,7 +553,7 @@ let ed = null;   // {boxes:[{box,cls,orig,vec}], removed:[], path, sel, drag}
 function cutPath(p, t) {       // the same path, ending at t (so you edit what you saw)
   if (t >= 0.999) return {...p};
   const q = {...p}, [x, y] = bez(p, t), [cx, cy] = bez(p, t / 2), [bx] = bez(p, 0);
-  q.ex = x / cv.width; q.ey = y / cv.height; q.cx = (2 * cx - (bx + x) / 2) / cv.width; q.cy = (2 * cy - (cv.height + y) / 2) / cv.height;
+  q.ex = x / cv.width; q.ey = y / cv.height; q.cx = (2 * cx - (bx + x) / 2) / cv.width; q.cy = (2 * cy - (HOOD * cv.height + y) / 2) / cv.height;
   return q;
 }
 function openEditor(frame, list, p) {
@@ -596,7 +631,7 @@ function endEdit() {
   hint('');
 }
 function handles() {
-  const p = ed.path, W = cv.width, H = cv.height, yb = H - 120 * W / innerWidth;   // above the button bar
+  const p = ed.path, W = cv.width, H = cv.height, yb = Math.min(H - 120 * W / innerWidth, HOOD * H - 20 * W / innerWidth);   // above the button bar and the hood
   const [mx, my] = bez(p, 0.5);
   return [
     {k: 'c', x: mx, y: my},
@@ -644,6 +679,10 @@ function select(b) {
 const pt = e => { const d = cv.width / innerWidth; return [e.clientX * d, e.clientY * d]; };
 cv.addEventListener('pointerdown', e => {
   const [px, py] = pt(e), d = cv.width / innerWidth, R = 26 * d;
+  if (setting) {
+    const H = cv.height, dh = Math.abs(py - Math.min(HOOD * H, H - 3 * d)), dz = Math.abs(py - HY * H);
+    setting.drag = dh < 40 * d && dh <= dz ? 'hood' : dz < 40 * d ? 'hy' : null; return;
+  }
   if (!editing) { liveTap(px, py); return; }
   cv.setPointerCapture?.(e.pointerId);
   if (ed.sel) {
@@ -661,6 +700,11 @@ cv.addEventListener('pointerdown', e => {
   select(null); ed.drag = {k: 'new', x: px, y: py, box: [px, py, 0, 0]};
 });
 cv.addEventListener('pointermove', e => {
+  if (setting?.drag) {
+    const y = pt(e)[1] / cv.height;
+    if (setting.drag === 'hood') HOOD = Math.max(HY + 0.15, Math.min(1, y)); else HY = Math.max(0.2, Math.min(HOOD - 0.15, y));
+    fitDef(); return;
+  }
   if (!editing || !ed?.drag) return;
   const [px, py] = pt(e), g = ed.drag, W = cv.width, H = cv.height, p = ed.path;
   const cl = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -672,12 +716,13 @@ cv.addEventListener('pointermove', e => {
     g.b.box = [Math.min(x1, x2), Math.min(y1, y2), Math.abs(x2 - x1), Math.abs(y2 - y1)];
   } else if (g.k === 'h') {
     if (g.h === 'b') p.bx = cl((px + g.dx) / W, 0.05, 0.95);
-    if (g.h === 'c') { p.cx = cl((2 * px - (p.bx * W + p.ex * W) / 2) / W, -0.5, 1.5); p.cy = cl((2 * py - (H + p.ey * H) / 2) / H, HY - 0.2, 1.3); }
-    if (g.h === 'e') { p.ex = cl(px / W, 0, 1); p.ey = cl(py / H, HY + 0.01, 0.97); }
-    if (g.h === 'w') { const yb = H - 120 * W / innerWidth; p.w = cl((px - p.bx * W) / W * (H - HY * H) / (yb - HY * H), 0.04, 0.45); }
+    if (g.h === 'c') { p.cx = cl((2 * px - (p.bx * W + p.ex * W) / 2) / W, -0.5, 1.5); p.cy = cl((2 * py - (HOOD * H + p.ey * H) / 2) / H, HY - 0.2, 1.3); }
+    if (g.h === 'e') { p.ex = cl(px / W, 0, 1); p.ey = cl(py / H, HY + 0.02, HOOD - 0.02); }
+    if (g.h === 'w') { const yb = Math.min(H - 120 * W / innerWidth, HOOD * H - 20 * W / innerWidth); p.w = cl((px - p.bx * W) / W * (H - HY * H) / (yb - HY * H), 0.04, 0.45); }
   }
 });
 cv.addEventListener('pointerup', () => {
+  if (setting) { setting.drag = null; return; }
   if (!editing || !ed?.drag) return;
   const g = ed.drag; ed.drag = null;
   if (g.k === 'new') {
@@ -758,6 +803,7 @@ async function open(m) {
   try { navigator.wakeLock && await navigator.wakeLock.request('screen'); } catch (e) {}
 }
 function close() {
+  if (setting) $('lineDone').click();
   if (editing) endEdit();
   running = false;
   if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
