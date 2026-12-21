@@ -1298,7 +1298,7 @@ function arcPath(p, A, weight) {
   return out;
 }
 function drawEdges(A, lw) {     // green road edges that run with the arc (and carry on past where blue stops)
-  if (!A) return;
+  if (!A || A.murky) return;      // road surface unreadable (night, glare): no guessed edges, only real lines are drawn
   const W = cv.width, H = cv.height, f = focal(), hz = A.hz * H, cx0 = A.cx0 * W, Z0 = f * CAM_H / (HOOD * H - hz);
   const pos = s => arcPos(A.k, A.k2 ?? A.k, s, Z0);
   ctx.strokeStyle = '#7dffb0'; ctx.lineWidth = lw; ctx.setLineDash([]); ctx.globalAlpha = 0.85 * (A.a ?? 1);
