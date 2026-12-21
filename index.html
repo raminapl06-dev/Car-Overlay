@@ -780,7 +780,8 @@ let lanes = null, HZ = null;              // HZ: horizon height found from the l
 const LANEKEY = 'caroverlay.lane';
 let laneRatio = 2.7, laneVx = 0.5, lastLaneSave = 0;
 function clampVx(v) { return Math.max(0.42, Math.min(0.58, v || 0.5)); }   // the camera points roughly down the middle of the picture
-try { const l = JSON.parse(localStorage.getItem(LANEKEY) || 'null'); if (l) { laneRatio = l.ratio; laneVx = clampVx(l.vx); HZ = l.hz == null ? null : Math.max(0.3, Math.min(0.75, l.hz)); } } catch (e) {}
+try { const l = JSON.parse(localStorage.getItem(LANEKEY) || 'null'); if (l) { laneRatio = l.ratio; laneVx = 0.5;   // straight-ahead is the picture's middle: an old saved value had drifted right and pulled the lane and path with it
+ HZ = l.hz == null ? null : Math.max(0.3, Math.min(0.75, l.hz)); } } catch (e) {}
 let laneTick = 0, laneFail = 0, laneSeen = 0;   // frames in a row with no lane: after a while the horizon is looked for everywhere (phone moved)
 // Cars tell us where the horizon is too: a car's width in the picture gives its distance, and the camera height then
 // says how far above its tyres the horizon must sit. Good for a fresh start or a new phone angle.
@@ -1097,7 +1098,7 @@ function laneAtY(y, La) {           // lane centre and half width at height y (s
   const xl = laneX(La, La.xl, y), xr = laneX(La, La.xr, y);
   return [(xl + xr) / 2, Math.max(1, (xr - xl) / 2)];
 }
-function laneRule() { const R = mem.rules.lane2 || []; return {off: recent(R, x => x.off) ?? 0, wr: recent(R, x => x.wr) ?? 0.88}; }   // centred between the lines unless you taught otherwise (where the phone sits on the glass isn't where the car is)
+function laneRule() { const R = mem.rules.lane2 || []; return {off: Math.max(-0.08, Math.min(0.08, recent(R, x => x.off) ?? 0)), wr: recent(R, x => x.wr) ?? 0.88}; }   // centred between the lines unless you taught otherwise (where the phone sits on the glass isn't where the car is)
 // The learned path, pulled into the lane: centre, bends and width follow the paint; how far it goes stays yours.
 function lanePath(p, La = lanes) {
   if (!La || !La.conf) return p;
