@@ -1012,7 +1012,7 @@ function findLanes(img, boxes, prev) {
   let force = false;
   if (pv && r && (++laneTick % 10 === 0 || odd(r))) {        // every so often look again from scratch, in case tracking settled on the wrong thing
     const keep = pv; pv = null; const g = run(laneHZ() * h, 0.06 * h, ax, 0.2 * w, 7, 9, 2); pv = keep;
-    if (g && (g.J > r.J + 0.12 || (outside(r) && !odd(g) && g.J > r.J - 0.15))) { force = odd(r) && !odd(g); r = g; pv = null; }   // you changed lanes: your new lane wins even if it's a bit fainter   // stuck on the wrong lane: move straight away
+    if (g && (g.J > r.J + 0.12 || (outside(r) && !odd(g) && g.J > r.J - 0.1 && Math.abs((g.xr - g.xl) / (r.xr - r.xl) - 1) < 0.25))) { force = odd(r) && !odd(g); r = g; pv = null; }   // you changed lanes: your new lane wins even if it's a bit fainter   // stuck on the wrong lane: move straight away
   }
   if (!r || Math.max(r.sl, r.sr) < 0.15) { pv = null; r = run(laneHZ() * h, (HZ == null ? 0.12 : 0.06) * h, w * laneVx, 0.2 * w, 9, 11, 2); }
   const weak = q => !q || (q.sl && q.sr ? Math.min(q.sl, q.sr) : 0.5 * Math.max(q.sl, q.sr)) < 0.2;
@@ -1150,8 +1150,8 @@ function freeSpace(img, boxes, yb, hz) {
 }
 const hoodHist = [];
 function updateHood(img) {             // median of recent readings, so a curb passing by can't move it
-  hoodHist.push(autoHood(img)); if (hoodHist.length > 9) hoodHist.shift();
-  const m = [...hoodHist].sort((a, b) => a - b)[hoodHist.length >> 1];
+  hoodHist.push(autoHood(img)); if (hoodHist.length > 15) hoodHist.shift();
+  const m = [...hoodHist].sort((a, b) => a - b)[Math.floor(hoodHist.length * 0.75)];   // the hood doesn't move: a stop bar or crosswalk edge (which reads higher) only passes by
   const want = Math.min(HOODU, m);
   if (Math.abs(want - HOOD) > 0.015) { HOOD = Math.round(want * 100) / 100; fitDef(); }
 }
