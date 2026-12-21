@@ -1031,6 +1031,13 @@ function findLanes(img, boxes, prev) {
     return null;   // turned off onto another road (or lost it for too long): that lane is gone
   }
   let out = {w, h, yb, vx: r.vx, vy: r.vy, xl: r.xl, xr: r.xr, c: r.c, tw: r.tw, sl: r.sl, sr: r.sr, conf, miss: 0};
+  // too wide for one lane (two lanes taken as one, glare hiding the dashes between): if there's a divider inside, your
+  // lane is the half you're in
+  if (r.E && (out.xr - out.xl) / Math.max(1, yb - out.vy) * CAM_H > 4.6) {
+    const W1 = out.xr - out.xl, Lg = {vx: out.vx, vy: out.vy, yb, c: out.c}; let bx = 0, bs = 0;
+    for (let x = out.xl + W1 * 0.3; x <= out.xl + W1 * 0.7; x += Math.max(1, w * 0.006)) { const sc = lineScore(r.E, r.M, w, Lg, x, out.c, 2); if (sc > bs) { bs = sc; bx = x; } }
+    if (bs >= 0.16) { if (ax < bx) { out.xr = bx; out.sr = bs; } else { out.xl = bx; out.sl = bs; } out.split = 1; }
+  }
   if (prev && prev.w === w && prev.yb === yb && !force) {
     const near = (a, b) => Math.abs(a.xl - b.xl) < 0.12 * w && Math.abs(a.xr - b.xr) < 0.12 * w && Math.abs(a.vy - b.vy) < 0.06 * h;
     if (near(prev, out)) { const f = 0.5; for (const k of ['vx', 'vy', 'xl', 'xr', 'c']) out[k] = prev[k] + (out[k] - prev[k]) * f; if (prev.tw && out.tw) out.tw = out.tw.map((v, i) => prev.tw[i] + (v - prev.tw[i]) * f); }
