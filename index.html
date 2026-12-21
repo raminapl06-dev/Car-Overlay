@@ -1036,20 +1036,31 @@ function leadTrack(list, La) {
     let X = (xC - cx) * Z / f, off = X;
     if (La) { const k = La.w / cv.width, [c, hw] = laneAtY(yB * k, La), wM = 2 * hw / k * Z / f; off = (xC - c / k) * Z / f; if (Math.abs(off) > wM * 0.75) continue; }   // in your lane (or nearly)
     else if (Math.abs(X - (lead?.k || 0) * Z * Z / 2) > 2) continue;
-    if (!best || Z < best.Z) best = {t: o, X, Z, off};
+    if (!best || Z < best.Z) best = {t: o, X, Z, off, Xc: (xC - laneVx * cv.width) * Z / f};
   }
   return best;
 }
+// The lead's trail: where the car ahead has driven over the last few seconds, kept on the ground and carried along with
+// your own driving (forward at your speed, turned with your turning). It is the road ahead, already driven: the path
+// planner follows its shape, not just where the car sits right now.
+let trail = [];
+function moveTrail() {
+  const dt = Math.max(0, Math.min(0.5, egoDt)), v = speedNow() * dt, a = egoRate * dt * drv.egoGain, c = Math.cos(a), sn = Math.sin(a), now = nowS();
+  trail = trail.map(p => { const Z = p.Z - v; return {X: p.X * c + Z * sn, Z: -p.X * sn + Z * c, t: p.t}; }).filter(p => p.Z > 3 && now - p.t < 5);
+}
 function updateLead(list, La) {
+  moveTrail();
   const c = leadTrack(list, La), now = nowS();
   if (!c) { if (lead && ++lead.gone > 4) lead = null; else if (lead) lead.n = Math.max(0, lead.n - 1); return; }
-  if (!lead || lead.t !== c.t) { lead = {...c, k: 2 * c.X / (c.Z * c.Z), vOff: 0, n: 0, gone: 0, badUntil: 0}; return; }
+  if (!lead || lead.t !== c.t) { lead = {...c, k: 2 * c.X / (c.Z * c.Z), vOff: 0, n: 0, gone: 0, badUntil: 0}; trail = []; return; }
   const dt = Math.max(0.03, egoDt), v = (c.off - lead.off) / dt;
   lead.vOff += (v - lead.vOff) * 0.5;
   const wM = 3.6;   // a typical lane
   if (Math.abs(lead.vOff) > 0.6 || Math.abs(c.off) > wM * 0.45) { lead.badUntil = now + 2; lead.n = 0; }   // changing lanes, turning off, swerving: don't follow
   const kObs = 2 * c.X / (c.Z * c.Z);
   Object.assign(lead, {X: c.X, Z: c.Z, off: c.off, gone: 0, n: lead.n + 1, k: lead.k + (kObs - lead.k) * 0.5});
+  if (now < lead.badUntil) trail = [];   // it's changing lanes or turning off: its trail isn't your road
+  else trail.push({X: c.Xc, Z: c.Z, t: now});
 }
 const leadOK = () => lead && lead.n >= 2 && nowS() > lead.badUntil;   // trusted fast: two steady looks
 // One guess at how the road bends, from everything that knows: your own turning (the scene swinging past, and your speed)
@@ -1359,12 +1370,22 @@ function arcPlan(img, boxes) {
   // a car driving ahead on your way (steady, not changing lanes) shows where the road goes: arcs through it are preferred
   const latAt = (k, k2, Z) => { let s = 0, P = pos(k, 0, k2); while (s < 45 && P[1] < Z) { s += 0.5; P = pos(k, s, k2); } return P[1] >= Z ? P[0] : null; };
   const ld = leadOK() && lead.Z < 35 ? {X: lead.X, Z: lead.Z} : null;
-  const openAhead = NNR && drive(0, true) >= 18;   // the road runs on straight ahead (through an intersection): a side street is no reason to turn
+  const openAhead = NNR && drive(0, true) >= 18;
+  // Thinking ahead, from more than the road surface:
+  //  - the lead's trail (where the car ahead actually drove) is followed along its whole length
+  //  - a path that runs over lane paint is cutting into another lane: costly unless you're turning
+  const tr = leadOK() ? trail.filter(p => p.Z > Z0 && p.Z < 45) : [];
+  const trailFit = (k, k2) => { if (tr.length < 3) return 0; let e = 0, n = 0; for (const p of tr) { const x = latAt(k, k2, p.Z); if (x == null) { e += 3; n++; continue; } e += Math.min(3, Math.abs(x - p.X)); n++; } return 8 * Math.max(0, 1 - e / n / 1.2); };
+  const LLp = (x, y) => { x = Math.round(x); y = Math.round(y); if (x < 0 || x >= w || y < 0 || y >= h) return 0; const u = NNR[0][x], v = NNR[1][y]; return u >= 0 && v >= 0 ? nn.ll[v * NNW + u] : 0; };
+  const paint = (k, k2, L) => {   // share of the way ahead where the car would be driving over a lane line
+    if (!NNR || turning()) return 0; let c = 0, n = 0;
+    for (let s = 3; s < Math.min(L, 30); s += 1.5) { const [X, Z] = pos(k, s, k2), [x, y] = proj(X, Z); if (y < y0 + 1) break; const d = f * 0.6 / Z; n++; if (Math.max(LLp(x, y), LLp(x - d, y), LLp(x + d, y)) > 0.55) c++; }
+    return n ? c / n : 0; };   // the road runs on straight ahead (through an intersection): a side street is no reason to turn
   for (const k of ARC_KS) for (const dk of [-0.09, -0.06, -0.03, 0, 0.03, 0.06, 0.09]) {
     const k2 = k + dk; if (Math.abs(k2) > 0.155) continue;
     if ((murky || openAhead) && Math.abs(k) > 0.034 && !turning()) continue;   // road surface can't be told from the rest (night, glare): no sharp turn called before it starts
     const L = drive(k, true, k2), J = Math.min(L, 26) - 30 * Math.abs(k - arcK) - turnCost * Math.abs(k - kPred) - Math.max(0, Math.abs(k - kPred) - 0.03) * turnCost * 2 - 20 * Math.abs(k2 - arcK2) - 12 * Math.abs(dk) - (L <= ARC_S1 && dk ? 1 : 0);   // far, steady, not swerving for nothing: a car parked at the end of the aisle is stopped for, not dodged
-    const J2 = ld ? (() => { const x = latAt(k, k2, ld.Z); return x == null ? -4 : 6 * Math.max(0, 1 - Math.abs(x - ld.X) / 1.5); })() : 0;
+    const J2 = (tr.length >= 3 ? trailFit(k, k2) : ld ? (() => { const x = latAt(k, k2, ld.Z); return x == null ? -4 : 6 * Math.max(0, 1 - Math.abs(x - ld.X) / 1.5); })() : 0) - 10 * paint(k, k2, L);
     if (!best || J + J2 > best.J) best = {J: J + J2, k, k2, L};
   }
   if (turning()) {   // in a turn (seen from the scene swinging past): the path keeps curving the way the car is going
@@ -1952,7 +1973,7 @@ if (location.hash === '#dbg') window.dbg = {   // test hook: run one picture thr
   mask() { const {M, w, h} = this.M, c = document.createElement('canvas'); c.width = w; c.height = h; const x = c.getContext('2d'), im = x.createImageData(w, h);
     for (let i = 0; i < w * h; i++) { const v = M[i]; im.data[i * 4] = v === 2 ? 255 : 0; im.data[i * 4 + 1] = v === 1 ? 200 : 0; im.data[i * 4 + 2] = 0; im.data[i * 4 + 3] = 255; }
     x.putImageData(im, 0, 0); return c.toDataURL(); },
-  state() { return JSON.stringify({l: lanes && {tw: lanes.tw, c: lanes.c, conf: lanes.conf, sl: lanes.sl, sr: lanes.sr, xl: lanes.xl, xr: lanes.xr, vx: lanes.vx, vy: lanes.vy, w: lanes.w, h: lanes.h}, path, hood: HOOD, night, nightLvl, carHZ, HZ, arc: arc && {k: arc.k, L: arc.L, road: arc.road, murky: arc.murky, el: arc.el, er: arc.er}, laneMode, egoDx, egoRate, egoTurn, miss: lanes?.miss, farS: lanes?.farS, drv, lead: lead && {Z: lead.Z, X: lead.X, off: lead.off, vOff: lead.vOff, n: lead.n, ok: leadOK()}}); },
+  state() { return JSON.stringify({l: lanes && {tw: lanes.tw, c: lanes.c, conf: lanes.conf, sl: lanes.sl, sr: lanes.sr, xl: lanes.xl, xr: lanes.xr, vx: lanes.vx, vy: lanes.vy, w: lanes.w, h: lanes.h}, path, hood: HOOD, night, nightLvl, carHZ, HZ, arc: arc && {k: arc.k, L: arc.L, road: arc.road, murky: arc.murky, el: arc.el, er: arc.er}, laneMode, egoDx, egoRate, egoTurn, miss: lanes?.miss, farS: lanes?.farS, drv, trail: trail.length, lead: lead && {Z: lead.Z, X: lead.X, off: lead.off, vOff: lead.vOff, n: lead.n, ok: leadOK()}}); },
   reset() { lanes = null; },
   async feed() { if (!this.nnUrl) return null; const b = new Uint8Array(await (await fetch(this.nnUrl)).arrayBuffer()), n = NNW * NNH, ll = new Float32Array(n), da = new Float32Array(n);
     for (let i = 0; i < n; i++) { ll[i] = b[i] / 255; da[i] = b[n + i] / 255; }
