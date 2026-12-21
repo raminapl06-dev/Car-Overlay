@@ -533,15 +533,20 @@ async function zoomLook(out, k) {
     let s = zoomSeen.find(s => !s.hit && iou(s.box, box) > 0.3);
     if (s) { s.n++; s.hit = true; s.box = box; s.score = Math.max(d.score, s.score * 0.9); s.cls = d.class; }
     else zoomSeen.push(s = {box, n: 1, hit: true, score: d.score, cls: d.class});
-    if (s.n >= 3) out.push({box, bbox: box, class: s.cls, cls: s.cls, score: s.score, zoom: true});
+    if (s.n >= 3 && (night || s.score >= 0.3 || (s.n >= 6 && onRoad(box)))) out.push({box, bbox: box, class: s.cls, cls: s.cls, score: s.score, zoom: true});   // in clear daylight a faint guess needs more to show (grass, haze shimmer)
   }
   if (far) { zoomSeen.forEach(s => { if (!s.hit) s.n -= 1.5; }); zoomSeen = zoomSeen.filter(s => s.n > 0).slice(-12); }
+}
+function onRoad(b) {   // a box whose wheels are on the road: within your lane's road (wider on sides where there are more lanes)
+  const La = lanes; if (!La || La.conf < 0.5) return true;
+  const k = La.w / cv.width, y = (b[1] + b[3]) * k, x = (b[0] + b[2] / 2) * k; if (y <= La.vy || y > La.yb + 5) return true;
+  const [c, hw] = laneAtY(y, La); return x > c - hw * (La.nl ? 3.6 : 1.7) && x < c + hw * (La.nr ? 3.6 : 1.7);
 }
 async function detect() {
   busy = true; const t0 = performance.now();
   try {
     const now = performance.now(), selfDue = now - lastSelf > 1500, frameDue = mem.paths.length && now - lastFrameVec > 400;
-    const laneDue = lanes?.conf === 1 && now - lastLane > 3000;
+    const laneDue = lanes?.conf === 1 && now - lastLane > 1000;   // learns your road's path every second on clear lanes
     const {out, fv, cand} = await analyze(src, !!feat && (mem.ex.length || wantVec || selfDue || frameDue || laneDue));
     try {
       const im = sctx.getImageData(0, 0, src.width, src.height);
@@ -588,7 +593,7 @@ async function detect() {
       if (!auto.some(x => cos(x.v, fv) > 0.985)) {
         mem.paths.push({v: fv, p, a: 1}); lastLane = now; dirty = true;
         if (auto.length >= 120) mem.paths.splice(mem.paths.indexOf(auto[0]), 1);
-      } else lastLane = now - 2000;
+      } else lastLane = now - 500;
     }
     if (dirty && now - lastSave > 10000) { lastSave = now; dirty = false; cap(); save(); }
   } catch (e) { report('Detect: ' + (e.message || e)); }
@@ -776,7 +781,7 @@ const LANEKEY = 'caroverlay.lane';
 let laneRatio = 2.7, laneVx = 0.5, lastLaneSave = 0;
 function clampVx(v) { return Math.max(0.42, Math.min(0.58, v || 0.5)); }   // the camera points roughly down the middle of the picture
 try { const l = JSON.parse(localStorage.getItem(LANEKEY) || 'null'); if (l) { laneRatio = l.ratio; laneVx = clampVx(l.vx); HZ = l.hz == null ? null : Math.max(0.3, Math.min(0.75, l.hz)); } } catch (e) {}
-let laneTick = 0, laneFail = 0;   // frames in a row with no lane: after a while the horizon is looked for everywhere (phone moved)
+let laneTick = 0, laneFail = 0, laneSeen = 0;   // frames in a row with no lane: after a while the horizon is looked for everywhere (phone moved)
 // Cars tell us where the horizon is too: a car's width in the picture gives its distance, and the camera height then
 // says how far above its tyres the horizon must sit. Good for a fresh start or a new phone angle.
 let carHZ = null;
@@ -961,9 +966,9 @@ function updateLead(list, La) {
   const wM = 3.6;   // a typical lane
   if (Math.abs(lead.vOff) > 0.6 || Math.abs(c.off) > wM * 0.45) { lead.badUntil = now + 2; lead.n = 0; }   // changing lanes, turning off, swerving: don't follow
   const kObs = 2 * c.X / (c.Z * c.Z);
-  Object.assign(lead, {X: c.X, Z: c.Z, off: c.off, gone: 0, n: lead.n + 1, k: lead.k + (kObs - lead.k) * 0.3});
+  Object.assign(lead, {X: c.X, Z: c.Z, off: c.off, gone: 0, n: lead.n + 1, k: lead.k + (kObs - lead.k) * 0.5});
 }
-const leadOK = () => lead && lead.n >= 3 && nowS() > lead.badUntil;
+const leadOK = () => lead && lead.n >= 2 && nowS() > lead.badUntil;   // trusted fast: two steady looks
 // One guess at how the road bends, from everything that knows: your own turning (the scene swinging past, and your speed)
 // and the car ahead (where it sits). They check each other: a lead that bends against a clear turn of yours is not
 // followed (it's turning off), and while you go straight a lead drifting sideways only counts a little.
@@ -1052,7 +1057,7 @@ function findLanes(img, boxes, prev) {
   let out = {w, h, yb, vx: r.vx, vy: r.vy, xl: r.xl, xr: r.xr, c: r.c, tw: r.tw, sl: r.sl, sr: r.sr, conf, miss: 0};
   if (prev && prev.miss && Math.abs(prev.shiftH || 0) > 3 && conf >= 0.6) {   // paint back after a predicted gap: did the turn-following over- or under-shoot? learn from it
     const resid = (out.xl + out.xr - prev.xl - prev.xr) / 2;
-    if (Math.abs(resid) < 0.1 * w) { drv.egoGain = Math.max(0.6, Math.min(1.4, drv.egoGain + 0.04 * Math.max(-1, Math.min(1, resid / prev.shiftH)))); drv.ng++; saveDrv(); }
+    if (Math.abs(resid) < 0.1 * w) { drv.egoGain = Math.max(0.6, Math.min(1.4, drv.egoGain + 0.08 * Math.max(-1, Math.min(1, resid / prev.shiftH)))); drv.ng++; saveDrv(); }
   }
   // too wide for one lane (two lanes taken as one, glare hiding the dashes between): if there's a divider inside, your
   // lane is the half you're in
@@ -1092,7 +1097,7 @@ function laneAtY(y, La) {           // lane centre and half width at height y (s
   const xl = laneX(La, La.xl, y), xr = laneX(La, La.xr, y);
   return [(xl + xr) / 2, Math.max(1, (xr - xl) / 2)];
 }
-function laneRule() { const R = mem.rules.lane2 || []; return {off: recent(R, x => x.off) ?? 0, wr: recent(R, x => x.wr) ?? 0.92}; }   // centred between the lines unless you taught otherwise (where the phone sits on the glass isn't where the car is)
+function laneRule() { const R = mem.rules.lane2 || []; return {off: recent(R, x => x.off) ?? 0, wr: recent(R, x => x.wr) ?? 0.88}; }   // centred between the lines unless you taught otherwise (where the phone sits on the glass isn't where the car is)
 // The learned path, pulled into the lane: centre, bends and width follow the paint; how far it goes stays yours.
 function lanePath(p, La = lanes) {
   if (!La || !La.conf) return p;
@@ -1120,6 +1125,7 @@ function smoothShow(o, n) {             // glide the drawn lines between detecti
   if (!o || o.w !== n.w || o.yb !== n.yb) return {...n};
   const q = {...n}; for (const k of ['vx', 'vy', 'xl', 'xr', 'c']) q[k] = o[k] + (n[k] - o[k]) * 0.25; for (const s of ['nl', 'nr']) if (o[s] && n[s]) q[s] = {...n[s], x: o[s].x + (n[s].x - o[s].x) * 0.25}; if (o.tw && n.tw) q.tw = n.tw.map((v, i) => o.tw[i] + (v - o.tw[i]) * 0.25); return q;
 }
+function behindCar(x, y) { for (const o of dets) { if (o.miss > 1 || !['car', 'truck', 'bus', 'motorcycle'].includes(o.cls)) continue; const [bx, by, bw, bh] = o.box; if (x > bx && x < bx + bw && y > by && y < by + bh) return true; } return false; }
 function drawLanes(La, lw) {
   if (!La) return;
   const k = cv.width / La.w;
@@ -1130,7 +1136,9 @@ function drawLanes(La, lw) {
     ctx.globalAlpha = side ? a0 * 0.45 : a0; ctx.lineWidth = side ? lw * 0.6 : lw;   // the lanes next to yours: thinner and fainter
     if (!side && !sc) ctx.globalAlpha = a0 * 0.7;               // not seen (worn paint): placed a lane-width from the other line, a little fainter, so your lane always shows both sides
     ctx.beginPath();
-    for (let i = 0; i <= 24; i++) { const y = La.vy + (La.yb - La.vy) * (0.15 + 0.85 * i / 24), x = laneX(La, xb, y) * k; i ? ctx.lineTo(x, y * k) : ctx.moveTo(x, y * k); }
+    let pen = false;   // paint is hidden behind cars: the line breaks there instead of being drawn across them
+    for (let i = 0; i <= 24; i++) { const y = La.vy + (La.yb - La.vy) * (0.15 + 0.85 * i / 24), x = laneX(La, xb, y) * k, Y = y * k;
+      if (behindCar(x, Y)) { pen = false; continue; } pen ? ctx.lineTo(x, Y) : ctx.moveTo(x, Y); pen = true; }
     ctx.stroke();
   }
   ctx.setLineDash([]); ctx.globalAlpha = 1;
@@ -1402,8 +1410,9 @@ function loop() {
   if (!busy && !(mode === 'image' && image.done) && grab()) { detect(); if (mode === 'image') image.done = true; }
   if (mode === 'image') { if (!image?.naturalWidth) return; ctx.drawImage(image, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, cv.width, cv.height); }
   else ctx.clearRect(0, 0, cv.width, cv.height);
-  if (showPath) { laneShow = smoothShow(laneShow, laneMode && lanes ? shiftLanes(lanes, liveShift()) : null); arcShow = smoothArc(arcShow, laneMode ? null : arc); drawLanes(laneShow, 3 * cv.width / innerWidth); drawEdges(arcShow, 3 * cv.width / innerWidth); pathShow = pathShow ? Object.fromEntries(Object.keys(path).map(k => [k, pathShow[k] + (path[k] - pathShow[k]) * 0.25])) : {...path};
-    pathT += (blockT(pathShow) - pathT) * 0.35; if (!laneMode && arcShow && (arcShow.a ?? 1) > 0.5) drawRibbon(arcShow, pathShow, pathT); else drawPath(pathShow, pathT); } else blocker = null;
+  if (showPath) { laneShow = smoothShow(laneShow, laneMode && lanes ? shiftLanes(lanes, liveShift()) : null); arcShow = smoothArc(arcShow, laneMode ? null : arc); pathShow = pathShow ? Object.fromEntries(Object.keys(path).map(k => [k, pathShow[k] + (path[k] - pathShow[k]) * 0.25])) : {...path};
+    pathT += (blockT(pathShow) - pathT) * 0.35; if (!laneMode && arcShow && (arcShow.a ?? 1) > 0.5) drawRibbon(arcShow, pathShow, pathT); else drawPath(pathShow, pathT);
+    drawLanes(laneShow, 4 * cv.width / innerWidth); drawEdges(arcShow, 4 * cv.width / innerWidth); } else blocker = null;   // lines on top of the path, so both always show
   drawBoxes();
   if (showPath) drawAhead(pathShow || path, pathT);
   if (setting) drawLines();
@@ -1841,7 +1850,7 @@ if (location.hash === '#dbg') window.dbg = {   // test hook: run one picture thr
     for (const o of dets) o.box = o.target.slice();
     pathShow = path; pathT = blockT(path); laneShow = laneMode ? lanes : null; arcShow = laneMode ? null : arc;
     ctx.drawImage(img, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, cv.width, cv.height);
-    const d = cv.width / innerWidth; drawLanes(laneShow, 3 * d); drawEdges(arcShow, 3 * d); if (!laneMode && arcShow) drawRibbon(arcShow, path, pathT); else drawPath(path, pathT); drawBoxes(); drawAhead(path, pathT);
+    const d = cv.width / innerWidth; if (!laneMode && arcShow) drawRibbon(arcShow, path, pathT); else drawPath(path, pathT); drawLanes(laneShow, 4 * d); drawEdges(arcShow, 4 * d); drawBoxes(); drawAhead(path, pathT);
     return cv.toDataURL('image/jpeg', 0.7);
   },
   async raw(img) {
