@@ -510,20 +510,32 @@ async function analyze(canvas, wantEmb) {
 // night glare that the whole-frame look misses).
 const zc = document.createElement('canvas'); zc.width = 400; zc.height = 160;
 let zoomTick = 0;
-const ZONES = [{x: 0.25, y: 0.05, w: 0.75, h: 0.55}, {x: 0, y: 0.3, w: 0.55, h: 0.6}, {x: 0.45, y: 0.3, w: 0.55, h: 0.6}];   // shares of the screen
+// "far" = a tight look straight down your lane at the horizon, for the car or truck far ahead in fog, rain or dark.
+const ZONES = ['far', {x: 0.25, y: 0.05, w: 0.75, h: 0.55}, 'far', {x: 0, y: 0.3, w: 0.55, h: 0.6}, 'far', {x: 0.45, y: 0.3, w: 0.55, h: 0.6}];   // shares of the screen
+let zoomSeen = [];   // faint vehicles in the far look, kept while they stay put
 async function zoomLook(out, k) {
   const [vw, vh] = srcSize(); if (!vw) return;
-  const S = ZONES[k % ZONES.length];
+  const Z = ZONES[k % ZONES.length], far = Z === 'far', hz = horizon(), ax = laneMode && lanes ? lanes.vx / lanes.w : laneVx;
+  const S = far ? {x: Math.max(0, Math.min(0.66, ax - 0.17)), y: Math.max(0, hz - 0.2), w: 0.34, h: 0.34} : Z;
   const sx = crop.sx + S.x * crop.sw, sy = crop.sy + S.y * crop.sh, sw = S.w * crop.sw, sh = S.h * crop.sh;
   zc.height = Math.round(zc.width * sh / sw);
   zc.getContext('2d').drawImage(mode === 'image' ? image : vid, sx, sy, sw, sh, 0, 0, zc.width, zc.height);
-  const raw = await det.detect(night ? brighten(zc) : zc, 10, 0.3), W = cv.width, H = cv.height;
+  const raw = await det.detect(night ? brighten(zc) : zc, 10, far ? 0.1 : 0.3), W = cv.width, H = cv.height;
+  const toScreen = b => [(S.x + b[0] / zc.width * S.w) * W, (S.y + b[1] / zc.height * S.h) * H, b[2] / zc.width * S.w * W, b[3] / zc.height * S.h * H];
+  if (far) zoomSeen.forEach(s => s.hit = false);
   for (const d of raw) {
-    if (!((d.class === 'stop sign' && d.score >= 0.35) || (d.class === 'person' && d.score >= 0.5) || (['car', 'truck', 'bus'].includes(d.class) && d.score >= 0.55))) continue;   // far cars too
-    const b = d.bbox, box = [(S.x + b[0] / zc.width * S.w) * W, (S.y + b[1] / zc.height * S.h) * H, b[2] / zc.width * S.w * W, b[3] / zc.height * S.h * H];
+    const veh = ['car', 'truck', 'bus'].includes(d.class), box = toScreen(d.bbox);
     if (out.some(o => iou(o.box, box) > 0.3)) continue;
-    out.push({box, bbox: box, class: d.class, cls: d.class, score: d.score, zoom: true});
+    if ((d.class === 'stop sign' && d.score >= 0.35) || (d.class === 'person' && d.score >= 0.5) || (veh && d.score >= 0.55)) { out.push({box, bbox: box, class: d.class, cls: d.class, score: d.score, zoom: true}); continue; }
+    if (!far || !veh || d.score < 0.12 || box[3] < 6) continue;
+    // a faint vehicle guess that keeps showing up in the same place look after look is real (fog, rain, dark):
+    // random false guesses jump around and don't survive
+    let s = zoomSeen.find(s => !s.hit && iou(s.box, box) > 0.3);
+    if (s) { s.n++; s.hit = true; s.box = box; s.score = Math.max(d.score, s.score * 0.9); s.cls = d.class; }
+    else zoomSeen.push(s = {box, n: 1, hit: true, score: d.score, cls: d.class});
+    if (s.n >= 3) out.push({box, bbox: box, class: s.cls, cls: s.cls, score: s.score, zoom: true});
   }
+  if (far) { zoomSeen.forEach(s => { if (!s.hit) s.n -= 1.5; }); zoomSeen = zoomSeen.filter(s => s.n > 0).slice(-12); }
 }
 async function detect() {
   busy = true;
@@ -536,8 +548,8 @@ async function detect() {
       if (!setting) updateHood(im);
       checkNight(im);
       lanes = findLanes(im, out, lanes);
-      freeSp = freeSpace(im, out, Math.min(im.height - 2, Math.round(HOOD * im.height) - 2), horizon());
-    } catch (e) { lanes = null; freeSp = null; }
+      arc = arcPlan(im, out);
+    } catch (e) { lanes = null; arc = null; }
     if (++zoomTick % 2 === 0) await zoomLook(out, zoomTick / 2);
     if (fv) { frameVec = fv; lastFrameVec = now; wantVec = false; }
     // ---- learning on its own while the app is open (your frozen-frame teaching always counts more) ----
@@ -558,7 +570,12 @@ async function detect() {
       if (now - lastFar > 1000 && !mem.ex.some(e => cos(e.v, d.vec) > 0.97)) { mem.ex.push({c: t.cls, u: 0, v: d.vec}); lastFar = now; dirty = true; }
     }
     track(out);
-    if (!editing) { const p = freePath(lanePath(predictPath(frameVec)), freeSp, (1 - (lanes?.conf || 0)) * (night ? 0.5 : 1)); for (const k in DEF) path[k] += (p[k] - path[k]) * 0.5; }
+    // painted lanes win on a real road; anywhere else (parking lots, worn paint, curves with no lines) the arc leads
+    const roadOK = night || !arc || arc.road >= 25, laneM = lanes ? (lanes.xr - lanes.xl) / Math.max(1, lanes.yb - lanes.vy) * CAM_H : 0;
+    if (lanes && (laneM < 2.4 || laneM > 5.5)) lanes.conf = Math.min(lanes.conf, 0.3);   // not a lane a car drives in (parking stall lines, the whole lot)
+    if (lanes && lanes.conf >= 0.45 && lanes.sl && lanes.sr && roadOK) { laneMode = true; laneHold = 8; }
+    else laneMode = laneMode && lanes && lanes.conf >= 0.15 && roadOK && --laneHold > 0;   // a flicker of weak paint doesn't flip back and forth
+    if (!editing) { const p = laneMode ? lanePath(predictPath(frameVec)) : arcPath(predictPath(frameVec), arc, 1); for (const k in DEF) path[k] += (p[k] - path[k]) * 0.5; }
     // clear lane lines on both sides: remember how the path runs on this kind of road, for when the paint is worn
     if (laneDue && fv && lanes?.conf === 1 && !blocker) {
       const p = lanePath(predictPath(fv)), auto = mem.paths.filter(x => x.a);
@@ -605,7 +622,7 @@ function bend(p, t) {          // Catmull-Rom through 0, o1…o5, 0 at t = 0, 1/
 function bez(p, t) { const [x, y] = bez0(p, t); return [x + bend(p, t) * cv.width, y]; }
 function horizon() {           // where the path narrows to: the lane lines' meeting point when they're found, else your setting
   const La = editing ? ed?.lanes : lanes;
-  return La?.conf > 0.3 ? La.vy / La.h : HY;
+  return La?.conf > 0.3 && (editing || laneMode) ? La.vy / La.h : (HZ ?? HY);   // off painted roads the lines' meeting point isn't trusted
 }
 function halfAt(p, y) { const H = cv.height, hy = horizon() * H; return p.w * cv.width * Math.max(0.06, (y - hy) / (H - hy)); }
 function tAtY(p, y) {          // first point along the path that reaches height y
@@ -886,6 +903,123 @@ function solve3(A, b) {   // 3×3 linear system by Cramer's rule
   const d = D(A); if (Math.abs(d) < 1e-9) return null;
   return [0, 1, 2].map(j => D(A.map((r, i) => r.map((v, k) => k === j ? b[i] : v))) / d);
 }
+// ---------- driving arc (parking lots, streets without paint) ----------
+// Looks at the ground from above: every drivable pixel (road-coloured, not a car) is placed on the ground plane using
+// the camera height and horizon, then a fan of smooth arcs (gentle left … straight … gentle right) is driven forward,
+// a car-width wide. The arc that gets furthest before it would leave the road wins, with a preference for the arc it
+// chose last time so it doesn't swing about. Blue follows that arc; the green lines are the road edges beside it.
+let arc = null, arcK = 0, arcShow = null, laneMode = false, laneHold = 0;
+const ARC_KS = Array.from({length: 21}, (_, i) => (i - 10) * 0.01);   // curvature, 1/m (tightest = 10 m radius)
+function arcPlan(img, boxes) {
+  const w = img.width, h = img.height, d = img.data, kb = w / cv.width;
+  const yb = Math.min(h - 2, Math.round(HOOD * h) - 2), hz = horizon() * h, f = focal() * kb, cx0 = w * laneVx;
+  if (yb - hz < 0.15 * h) return null;
+  const y0 = Math.max(1, Math.ceil(hz + 1)), M = new Uint8Array(w * h);   // 1 = drivable
+  for (const o of boxes) { if (o.miss || !['car', 'truck', 'bus', 'motorcycle'].includes(o.cls)) continue; const b = o.target || o.box;   // people and signs don't end the road: the path stops for them separately
+    const x0 = Math.max(0, Math.floor(b[0] * kb)), x1 = Math.min(w - 1, Math.ceil((b[0] + b[2]) * kb)), y1 = Math.min(h - 1, Math.ceil((b[1] + b[3]) * kb));
+    for (let y = Math.max(0, Math.floor(b[1] * kb)); y <= y1; y++) M.fill(2, y * w + x0, y * w + x1 + 1); }
+  const S = [];
+  for (let y = yb - 6; y <= yb - 2; y++) for (let x = Math.round(w * 0.38); x <= Math.round(w * 0.62); x += 2) { const i = (y * w + x) * 4; S.push([d[i], d[i + 1], d[i + 2]]); }
+  S.sort((a, b) => (a[0] + a[1] + a[2]) - (b[0] + b[1] + b[2]));
+  const mid = S.slice(Math.floor(S.length * 0.2), Math.ceil(S.length * 0.8)), ref = [0, 1, 2].map(k => mid.reduce((s, p) => s + p[k], 0) / mid.length);
+  roadRef = roadRef ? roadRef.map((v, k) => v + (ref[k] - v) * 0.3) : ref;
+  const [rr, rg, rb] = roadRef, rl = (rr + rg + rb) / 3 + 1, cr = (rr - rg) / rl, cb = (rb - rg) / rl;
+  // bottom-up: road-coloured, or smoothly continuing road from just below (far asphalt lit differently: dusk sky, headlights)
+  for (let y = yb; y >= y0; y--) for (let x = 0; x < w; x++) {
+    const j = y * w + x; if (M[j]) continue;   // 2 = a car: road, but not yours to drive into
+    const i = j * 4, r = d[i], g = d[i + 1], b = d[i + 2], l = (r + g + b) / 3 + 1, q = l / rl, sr = (r - g) / l, sb = (b - g) / l;
+    const road = q > 0.5 && q < 1.7 && Math.abs(sr - cr) < 0.12 && Math.abs(sb - cb) < 0.14;
+    const paint = q >= 1.3 && Math.abs(sr) < 0.08 && Math.abs(sb) < 0.12;   // white paint (crosswalks, stall lines) is still road
+    let grow = false;
+    if (!road && !paint && y < yb && q > 0.3 && q < 2.4 && Math.abs(sr - cr) < 0.3 && Math.abs(sb - cb) < 0.3) {
+      for (let u = -1; u <= 1 && !grow; u++) { const xx = x + u; if (xx < 0 || xx >= w || M[j + w + u] !== 1) continue;
+        const k2 = (j + w + u) * 4, r2 = d[k2], g2 = d[k2 + 1], b2 = d[k2 + 2], l2 = (r2 + g2 + b2) / 3 + 1;
+        grow = Math.abs(l / l2 - 1) < 0.14 && Math.abs(sr - (r2 - g2) / l2) < 0.06 && Math.abs(sb - (b2 - g2) / l2) < 0.06; }
+    }
+    M[j] = road || paint || grow ? 1 : 0;
+  }
+  const Z0 = f * CAM_H / (yb - hz), at = (x, y) => { x = Math.round(x); y = Math.round(y); return x >= 0 && x < w && y >= y0 && y <= yb ? M[y * w + x] : 0; };
+  const proj = (X, Z) => [cx0 + f * X / Z, hz + f * CAM_H / Z];
+  const pos = (k, s) => Math.abs(k) < 1e-4 ? [0, Z0 + s] : [(1 - Math.cos(k * s)) / k, Z0 + Math.sin(k * s) / k];
+  const drive = (k, carsOk) => {          // how far (m) a car-wide box gets along this arc
+    let s = 0, bad = 0, last = 0, badY = 1e9;
+    for (; s < 45; s += 0.5) {
+      if (Math.abs(k * s) > 0.7) break;   // past ~40° of turn it's out of view: don't guess
+      const [X, Z] = pos(k, s); if (Z <= Z0 * 0.9) break;
+      const [x, y] = proj(X, Z); if (y < y0 + 1) { last = s; break; }   // reached the horizon: as far as we can see
+      const hw = f * 0.95 / Z; let n = 0;
+      for (const u of [-1, -0.5, 0, 0.5, 1]) { const v = at(x + u * hw, y); n += v === 1 || (carsOk && v === 2) ? 1 : 0; }
+      if (n >= 3) { bad = 0; badY = y; last = s; } else if (++bad > 2 && badY - y >= 3) break;   // a blocked stretch, not just a small blotch
+    }
+    return last;
+  };
+  let best = null;
+  for (const k of ARC_KS) {
+    const L = drive(k, true), J = Math.min(L, 26) - 30 * Math.abs(k - arcK) - 30 * Math.abs(k);   // far, steady, not swerving for nothing: a car parked at the end of the aisle is stopped for, not dodged
+    if (!best || J > best.J) best = {J, k, L};
+  }
+  if (!best || best.L < 2) return null;
+  arcK += (best.k - arcK) * 0.5;
+  const k = arcK, L = Math.max(2, drive(k));
+  // road edges beside the arc, as sideways distances in metres
+  const el = [], er = [];
+  for (let s = 0; s < Math.min(L + 15, 45); s += 1) {
+    const [X, Z] = pos(k, s); if (Z <= Z0 * 0.9) break; const [x, y] = proj(X, Z); if (y < y0 + 1) break;
+    if (at(x, y) !== 1) continue;
+    const m = f / Z, lim = 5 * m;
+    for (const [arr, dir] of [[el, -1], [er, 1]]) {
+      let e = 0, gap = 0;
+      for (let u = 1; u < lim; u++) { if (at(x + dir * u, y) === 1) { e = u; gap = 0; } else if (++gap > 2) break; }
+      if (e > 0 && e < lim - 2 && x + dir * (e + 3) >= 0 && x + dir * (e + 3) < w) arr.push([s, e / m]);   // a real edge, not the picture's border
+    }
+  }
+  const fit = A => { if (A.length < 5) return null; const v = A.map(a => a[1]).sort((a, b) => a - b), med = v[v.length >> 1];
+    const B = A.filter(a => Math.abs(a[1] - med) < 0.8); return B.length >= Math.max(5, A.length * 0.5) ? {d: B.reduce((s, a) => s + a[1], 0) / B.length, s0: B[0][0], s1: B[B.length - 1][0]} : null; };
+  if (window.dbg) dbg.M = {M, w, h, y0, yb};
+  return {k, L, road: drive(0, true), Z0, hz: hz / h, cx0: cx0 / w, el: fit(el), er: fit(er), w, h};
+}
+// The arc as a path (screen units). Width = your car.
+function arcPath(p, A, weight) {
+  if (!A || weight <= 0) return p;
+  const W = cv.width, H = cv.height, f = focal(), hz = A.hz * H, cx0 = A.cx0 * W, Z0 = f * CAM_H / (HOOD * H - hz);
+  const pos = s => Math.abs(A.k) < 1e-4 ? [0, Z0 + s] : [(1 - Math.cos(A.k * s)) / A.k, Z0 + Math.sin(A.k * s) / A.k];
+  const L = A.L, [Xe, Ze] = pos(L), eY = Math.max(A.hz + 0.02, (hz + f * CAM_H / Ze) / H);
+  const y0 = HOOD * H, y1 = eY * H;
+  const X = t => { const y = y0 + (y1 - y0) * t, Z = f * CAM_H / Math.max(1, y - hz);
+    const s = Math.abs(A.k) < 1e-4 ? Z - Z0 : Math.asin(Math.max(-1, Math.min(1, A.k * (Z - Z0)))) / A.k, [Xs] = pos(Math.min(L, Math.max(0, s)));
+    return cx0 + f * Xs / Z; };
+  const q = {...p, ey: eY, cy: (HOOD + eY) / 2}, x0 = X(0), x1 = X(1);
+  q.bx = x0 / W; q.ex = x1 / W; q.cx = (2 * X(0.5) - (x0 + x1) / 2) / W;
+  for (const key of OK) q[key] = 0;
+  OK.forEach((key, i) => { const t = (i + 1) / 6; q[key] = Math.max(-0.5, Math.min(0.5, (X(t) - bez0(q, t)[0]) / W)); });
+  q.w = 1.0 * (H - hz) / (CAM_H * W);   // a car-width (2 m) band
+  const out = {...p};
+  for (const key of ['bx', 'cx', 'cy', 'ex', 'ey', 'w', ...OK]) out[key] = p[key] + (q[key] - p[key]) * weight;
+  return out;
+}
+function drawEdges(A, lw) {     // green road edges that run with the arc (and carry on past where blue stops)
+  if (!A) return;
+  const W = cv.width, H = cv.height, f = focal(), hz = A.hz * H, cx0 = A.cx0 * W, Z0 = f * CAM_H / (HOOD * H - hz);
+  const pos = s => Math.abs(A.k) < 1e-4 ? [0, Z0 + s] : [(1 - Math.cos(A.k * s)) / A.k, Z0 + Math.sin(A.k * s) / A.k];
+  ctx.strokeStyle = '#7dffb0'; ctx.lineWidth = lw; ctx.setLineDash([]); ctx.globalAlpha = 0.85 * (A.a ?? 1);
+  for (const [e, dir] of [[A.el, -1], [A.er, 1]]) {
+    if (!e || e.d < 1.1) continue; ctx.beginPath(); let n = 0;   // an edge inside the car's own width is noise
+    for (let s = Math.max(0, e.s0 - 2); s <= e.s1; s += 0.5) {
+      const [X, Z] = pos(s), th = A.k * s, Xe = X + dir * e.d * Math.cos(th), Ze = Z - dir * e.d * Math.sin(th);
+      if (Ze <= 0.5) break; const x = cx0 + f * Xe / Ze, y = hz + f * CAM_H / Ze; if (y > HOOD * H) continue;
+      if (n++) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+    }
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+}
+function smoothArc(o, n) {
+  if (!n) return o && (o.a ?? 1) > 0.1 ? {...o, a: (o.a ?? 1) * 0.8} : null;
+  if (!o) return {...n, a: 1};
+  const q = {...n, a: 1}; for (const k of ['k', 'L', 'hz', 'cx0']) q[k] = o[k] + (n[k] - o[k]) * 0.3;
+  for (const s of ['el', 'er']) if (o[s] && n[s]) q[s] = {d: o[s].d + (n[s].d - o[s].d) * 0.3, s0: n[s].s0, s1: o[s].s1 + (n[s].s1 - o[s].s1) * 0.3};
+  return q;
+}
 // Path through the free space: follows its middle (so it bends with the aisle) and ends where the space ends.
 function freePath(p, F, weight) {
   if (!F || weight <= 0) return p;
@@ -940,7 +1074,7 @@ function loop() {
   if (!busy && !(mode === 'image' && image.done) && grab()) { detect(); if (mode === 'image') image.done = true; }
   if (mode === 'image') { if (!image?.naturalWidth) return; ctx.drawImage(image, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, cv.width, cv.height); }
   else ctx.clearRect(0, 0, cv.width, cv.height);
-  if (showPath) { laneShow = smoothShow(laneShow, lanes?.conf >= 0.45 && lanes.sl && lanes.sr ? lanes : null); drawLanes(laneShow, 3 * cv.width / innerWidth); pathShow = pathShow ? Object.fromEntries(Object.keys(path).map(k => [k, pathShow[k] + (path[k] - pathShow[k]) * 0.25])) : {...path};
+  if (showPath) { laneShow = smoothShow(laneShow, laneMode ? lanes : null); arcShow = smoothArc(arcShow, laneMode ? null : arc); drawLanes(laneShow, 3 * cv.width / innerWidth); drawEdges(arcShow, 3 * cv.width / innerWidth); pathShow = pathShow ? Object.fromEntries(Object.keys(path).map(k => [k, pathShow[k] + (path[k] - pathShow[k]) * 0.25])) : {...path};
     pathT += (blockT(pathShow) - pathT) * 0.35; drawPath(pathShow, pathT); } else blocker = null;
   drawBoxes();
   if (showPath) drawAhead(pathShow || path, pathT);
@@ -1375,9 +1509,9 @@ if (location.hash === '#dbg') window.dbg = {   // test hook: run one picture thr
     grab(); await detect();
     if (!render) return {lanes: lanes && JSON.parse(JSON.stringify(lanes)), boxes: dets.map(o => o.target.map(v => v * src.width / cv.width)), hy: HY, hood: HOOD, w: src.width, h: src.height};
     for (const o of dets) o.box = o.target.slice();
-    pathShow = path; pathT = blockT(path); laneShow = lanes?.conf >= 0.45 && lanes.sl && lanes.sr ? lanes : null;
+    pathShow = path; pathT = blockT(path); laneShow = laneMode ? lanes : null; arcShow = laneMode ? null : arc;
     ctx.drawImage(img, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, cv.width, cv.height);
-    const d = cv.width / innerWidth; drawLanes(laneShow, 3 * d); drawPath(path, pathT); drawBoxes(); drawAhead(path, pathT);
+    const d = cv.width / innerWidth; drawLanes(laneShow, 3 * d); drawEdges(arcShow, 3 * d); drawPath(path, pathT); drawBoxes(); drawAhead(path, pathT);
     return cv.toDataURL('image/jpeg', 0.7);
   },
   async raw(img) {
@@ -1386,7 +1520,10 @@ if (location.hash === '#dbg') window.dbg = {   // test hook: run one picture thr
     sctx.drawImage(img, (img.naturalWidth - sw) / 2, (img.naturalHeight - sh) / 2, sw, sh, 0, 0, src.width, src.height);
     return (await det.detect(src, 30, 0.1)).map(d => d.class + ':' + d.score.toFixed(2) + '@' + d.bbox.map(Math.round).join(','));
   },
-  state() { return JSON.stringify({l: lanes && {conf: lanes.conf, sl: lanes.sl, sr: lanes.sr, xl: lanes.xl, xr: lanes.xr, vx: lanes.vx, vy: lanes.vy, w: lanes.w, h: lanes.h}, path, hood: HOOD, night, nightLvl, fs: freeSp && freeSp.rows.length}); },
+  mask() { const {M, w, h} = this.M, c = document.createElement('canvas'); c.width = w; c.height = h; const x = c.getContext('2d'), im = x.createImageData(w, h);
+    for (let i = 0; i < w * h; i++) { const v = M[i]; im.data[i * 4] = v === 2 ? 255 : 0; im.data[i * 4 + 1] = v === 1 ? 200 : 0; im.data[i * 4 + 2] = 0; im.data[i * 4 + 3] = 255; }
+    x.putImageData(im, 0, 0); return c.toDataURL(); },
+  state() { return JSON.stringify({l: lanes && {conf: lanes.conf, sl: lanes.sl, sr: lanes.sr, xl: lanes.xl, xr: lanes.xr, vx: lanes.vx, vy: lanes.vy, w: lanes.w, h: lanes.h}, path, hood: HOOD, night, nightLvl, arc: arc && {k: arc.k, L: arc.L, road: arc.road, el: arc.el, er: arc.er}, laneMode}); },
   reset() { lanes = null; },
 };
 try { navigator.serviceWorker?.register('sw.js'); } catch (e) {}
