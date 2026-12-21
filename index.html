@@ -908,7 +908,7 @@ function lanePath(p, La = lanes) {
   OK.forEach((key, i) => { const t = (i + 1) / 6; q[key] = Math.max(-0.5, Math.min(0.5, (X(t) - bez0(q, t)[0]) / W)); });
   q.w = Math.max(0.04, Math.min(0.45, wr * laneAtY(y0 / k, La)[1] * k / W * (H - hz * H) / Math.max(1, y0 - hz * H)));
   const out = {...p};
-  for (const key of ['bx', 'cx', 'cy', 'ex', 'ey', 'w', ...OK]) out[key] = p[key] + (q[key] - p[key]) * La.conf;
+  for (const key of ['bx', 'cx', 'cy', 'ex', 'ey', 'w', ...OK]) out[key] = p[key] + (q[key] - p[key]) * (key === 'ey' ? La.conf : 1);   // shape and width always from the lines (only how far it reaches blends with what it learned): no half-and-half hooks
   return out;
 }
 function laneLearn(path, La) {       // where you put the path inside the lane, from a save
