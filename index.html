@@ -624,7 +624,7 @@ function bend(p, t) {          // Catmull-Rom through 0, o1…o5, 0 at t = 0, 1/
 function bez(p, t) { const [x, y] = bez0(p, t); return [x + bend(p, t) * cv.width, y]; }
 function horizon() {           // where the path narrows to: the lane lines' meeting point when they're found, else your setting
   const La = editing ? ed?.lanes : lanes;
-  return La?.conf > 0.3 && (editing || laneMode) ? La.vy / La.h : (HZ ?? HY);   // off painted roads the lines' meeting point isn't trusted
+  return La?.conf > 0.3 && (editing || laneMode) ? La.vy / La.h : (HZ ?? carHZ ?? HY);   // off painted roads the lines' meeting point isn't trusted
 }
 function halfAt(p, y) { const H = cv.height, hy = horizon() * H; return p.w * cv.width * Math.max(0.06, (y - hy) / (H - hy)); }
 function tAtY(p, y) {          // first point along the path that reaches height y
@@ -693,8 +693,19 @@ const LANEKEY = 'caroverlay.lane';
 let laneRatio = 2.7, laneVx = 0.5, lastLaneSave = 0;
 function clampVx(v) { return Math.max(0.42, Math.min(0.58, v || 0.5)); }   // the camera points roughly down the middle of the picture
 try { const l = JSON.parse(localStorage.getItem(LANEKEY) || 'null'); if (l) { laneRatio = l.ratio; laneVx = clampVx(l.vx); HZ = l.hz == null ? null : Math.max(0.3, Math.min(0.75, l.hz)); } } catch (e) {}
-let laneTick = 0;
-const laneHZ = () => HZ ?? Math.min(0.75, HY + 0.06);   // where to look for the horizon
+let laneTick = 0, laneFail = 0;   // frames in a row with no lane: after a while the horizon is looked for everywhere (phone moved)
+// Cars tell us where the horizon is too: a car's width in the picture gives its distance, and the camera height then
+// says how far above its tyres the horizon must sit. Good for a fresh start or a new phone angle.
+let carHZ = null;
+function carHorizon(boxes) {
+  const v = [];
+  for (const o of boxes) { if (o.miss || o.cls !== 'car') continue; const b = o.target || o.box; if (b[2] < cv.width * 0.03) continue;
+    v.push((b[1] + b[3] - CAM_H * b[2] / 1.8) / cv.height); }
+  if (!v.length) return;
+  v.sort((a, b) => a - b); const m = Math.max(0.2, Math.min(0.8, v[v.length >> 1]));
+  carHZ = carHZ == null ? m : carHZ + (m - carHZ) * 0.1;
+}
+const laneHZ = () => HZ != null && !(carHZ != null && Math.abs(carHZ - HZ) > 0.1) ? HZ : carHZ ?? Math.min(0.75, HY + 0.06);   // where to look for the horizon
 function laneEvidence(img, y0, y1, vy) {
   const w = img.width, d = img.data, E = new Float32Array(w * img.height), g = new Float32Array(w), sat = new Float32Array(w);
   for (let y = Math.max(0, y0); y <= y1; y++) {
@@ -795,6 +806,7 @@ function bestPair(E, M, w, L, pv, step) {
   return best;
 }
 function findLanes(img, boxes, prev) {
+  carHorizon(boxes);
   const CS = prev ? [-0.04, 0, 0.04] : [-0.06, 0, 0.06];
   const w = img.width, h = img.height, yb = Math.min(h - 1, Math.round(HOOD * h) - 2);
   let pv = prev && prev.w === w && prev.yb === yb ? prev : null;
@@ -815,7 +827,7 @@ function findLanes(img, boxes, prev) {
         if (q) { q.J -= Math.abs(dc) * 0.5; if (!r || q.J > r.J) { r = q; rc = c; } }
       }
       if (r) r.c0 = rc;
-      if (r) r.J -= 1.2 * Math.abs(vy - vyC) / h + 0.4 * Math.abs(vx - vxC) / w + (HZ != null ? 0.2 * Math.abs(vy - HZ * h) / h + 0.3 * Math.abs(vx - laneVx * w) / w : 0);   // anchored to where this phone's horizon usually is, so it can't drift   // the horizon and straight-ahead don't jump around
+      if (r) r.J -= 1.2 * Math.abs(vy - vyC) / h + 0.4 * Math.abs(vx - vxC) / w + (HZ != null ? 0.2 * Math.abs(vy - laneHZ() * h) / h + 0.3 * Math.abs(vx - laneVx * w) / w : 0) + (carHZ != null ? 0.3 * Math.abs(vy - carHZ * h) / h : 0);   // anchored to where this phone's horizon usually is, so it can't drift   // the horizon and straight-ahead don't jump around
       if (r && (!best || r.J > best.J)) best = {...r, vx, vy};
     }
     if (!best) return null;
@@ -839,8 +851,13 @@ function findLanes(img, boxes, prev) {
     if (g && g.J > r.J + 0.12) { force = odd(r) && !odd(g); r = g; pv = null; }   // stuck on the wrong lane: move straight away
   }
   if (!r || Math.max(r.sl, r.sr) < 0.15) { pv = null; r = run(laneHZ() * h, (HZ == null ? 0.12 : 0.06) * h, w * laneVx, 0.2 * w, 9, 11, 2); }
+  const weak = q => !q || (q.sl && q.sr ? Math.min(q.sl, q.sr) : 0.5 * Math.max(q.sl, q.sr)) < 0.2;
+  if ((weak(r) || odd(r)) && (HZ == null || laneFail > 8 || odd(r))) {   // phone remounted at a new angle: the horizon can be anywhere (straight ahead can't)
+    const g = run(0.5 * h, 0.24 * h, w * laneVx, 0.1 * w, 17, 9, 2); if (g && (!r || g.J > r.J)) { r = g; pv = null; }
+  }
   const q = s => Math.max(0, Math.min(1, (s - 0.12) / 0.18));
   const conf = r ? (r.sl && r.sr ? Math.min(q(r.sl), q(r.sr)) : 0.5 * q(r.sl || r.sr)) : 0;
+  laneFail = !r || conf < 0.3 ? laneFail + 1 : 0;
   if (!r || conf < 0.15) { if (prev && (prev.miss || 0) < 4) return {...prev, miss: (prev.miss || 0) + 1, conf: prev.conf * 0.7}; return null; }
   let out = {w, h, yb, vx: r.vx, vy: r.vy, xl: r.xl, xr: r.xr, c: r.c, tw: r.tw, sl: r.sl, sr: r.sr, conf, miss: 0};
   if (prev && prev.w === w && prev.yb === yb && !force) {
@@ -852,7 +869,7 @@ function findLanes(img, boxes, prev) {
   }
   if (r.sl && r.sr && conf > 0.5) laneRatio = Math.max(1.8, Math.min(4, laneRatio + ((out.xr - out.xl) / (yb - out.vy) - laneRatio) * 0.05));   // learn this road's lane width
   if (conf > 0.8 && r.sl > 0.25 && r.sr > 0.25) {   // remember where this phone's horizon and straight-ahead are, across visits
-    HZ = HZ == null ? out.vy / h : HZ + (out.vy / h - HZ) * 0.03; if (out.sl && out.sr && conf > 0.5) laneVx = clampVx(laneVx + (out.vx / w - laneVx) * 0.03);   // straight-ahead only learns from a clear lane
+    HZ = HZ == null ? out.vy / h : HZ + (out.vy / h - HZ) * (conf > 0.6 && Math.abs(out.vy / h - HZ) > 0.06 ? 0.15 : 0.03);   // a clear lane far from the old horizon: the phone moved, catch up fast if (out.sl && out.sr && conf > 0.5) laneVx = clampVx(laneVx + (out.vx / w - laneVx) * 0.03);   // straight-ahead only learns from a clear lane
     const t = Date.now(); if (t - lastLaneSave > 5000) { lastLaneSave = t; try { localStorage.setItem(LANEKEY, JSON.stringify({ratio: laneRatio, vx: laneVx, hz: HZ})); } catch (e) {} }
   }
   return out;
@@ -1595,7 +1612,7 @@ if (location.hash === '#dbg') window.dbg = {   // test hook: run one picture thr
   mask() { const {M, w, h} = this.M, c = document.createElement('canvas'); c.width = w; c.height = h; const x = c.getContext('2d'), im = x.createImageData(w, h);
     for (let i = 0; i < w * h; i++) { const v = M[i]; im.data[i * 4] = v === 2 ? 255 : 0; im.data[i * 4 + 1] = v === 1 ? 200 : 0; im.data[i * 4 + 2] = 0; im.data[i * 4 + 3] = 255; }
     x.putImageData(im, 0, 0); return c.toDataURL(); },
-  state() { return JSON.stringify({l: lanes && {conf: lanes.conf, sl: lanes.sl, sr: lanes.sr, xl: lanes.xl, xr: lanes.xr, vx: lanes.vx, vy: lanes.vy, w: lanes.w, h: lanes.h}, path, hood: HOOD, night, nightLvl, arc: arc && {k: arc.k, L: arc.L, road: arc.road, el: arc.el, er: arc.er}, laneMode}); },
+  state() { return JSON.stringify({l: lanes && {conf: lanes.conf, sl: lanes.sl, sr: lanes.sr, xl: lanes.xl, xr: lanes.xr, vx: lanes.vx, vy: lanes.vy, w: lanes.w, h: lanes.h}, path, hood: HOOD, night, nightLvl, carHZ, HZ, arc: arc && {k: arc.k, L: arc.L, road: arc.road, el: arc.el, er: arc.er}, laneMode}); },
   reset() { lanes = null; },
 };
 try { navigator.serviceWorker?.register('sw.js'); } catch (e) {}
