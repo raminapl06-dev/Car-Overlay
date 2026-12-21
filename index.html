@@ -425,6 +425,7 @@ function models() {
       ES = feat.inputs[0].shape[1] || 128;
       tf.tidy(() => feat.predict(tf.zeros([EB, ES, ES, 3]))).dispose?.();
     } catch (e) { feat = null; report('Learning is off: ' + e.message); }
+    await loadRoadNet();
     status('Warming up…');
     const warm = document.createElement('canvas'); warm.width = 320; warm.height = 640; await det.detect(warm, 30, 0.15);
     if (feat && mem.fx !== FX) await rebuild();
@@ -435,6 +436,65 @@ function models() {
   return loading;
 }
 
+// ---------- road network ----------
+// A trained neural network (YOLOP, MIT licence, trained on 100,000 dashcam drives from BDD100K: day, night, rain, city
+// streets and highways) looks at each frame and marks two things: lane-line paint, and the road a car can drive on.
+// The lane finder fits your lane to its paint marks instead of raw brightness (so glare, cracks, curbs, shadows and
+// tyre marks don't fool it), and the driving arc keeps to its drivable road. If it can't load, the hand-made finders run.
+const NNW = 512, NNH = 288, NN_PAINT = 0.3, NN_OUT = ['Identity:0', 'Identity_1:0', 'Identity_2:0', 'Identity_3:0', 'Identity_4:0'];
+// It also finds vehicles (trained only on cars, trucks and buses seen from a car, so it spots far, dark and glare-washed
+// ones the general detector misses). Its three grids (every 8, 16, 32 px) each guess 3 box shapes per cell.
+const NN_ANC = [[3, 9, 5, 11, 4, 20], [7, 18, 6, 39, 12, 31], [19, 50, 38, 81, 68, 157]], NN_STR = [8, 16, 32];
+function nnBoxes(grids, minS) {     // → [x1, y1, x2, y2, score] in network px, overlaps merged
+  const sg = v => 1 / (1 + Math.exp(-v)), B = [];
+  grids.forEach((g, i) => { const s = NN_STR[i], gw = NNW / s, gh = NNH / s;
+    for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) for (let a = 0; a < 3; a++) {
+      const o = ((y * gw + x) * 3 + a) * 6, sc = sg(g[o + 4]) * sg(g[o + 5]); if (sc < minS) continue;
+      const cx = (sg(g[o]) * 2 - 0.5 + x) * s, cy = (sg(g[o + 1]) * 2 - 0.5 + y) * s, bw = (sg(g[o + 2]) * 2) ** 2 * NN_ANC[i][a * 2], bh = (sg(g[o + 3]) * 2) ** 2 * NN_ANC[i][a * 2 + 1];
+      B.push([cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2, sc]);
+    } });
+  B.sort((a, b) => b[4] - a[4]); const keep = [];
+  const io = (a, b) => { const w = Math.min(a[2], b[2]) - Math.max(a[0], b[0]), h = Math.min(a[3], b[3]) - Math.max(a[1], b[1]); if (w <= 0 || h <= 0) return 0; const i = w * h; return i / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - i); };
+  for (const b of B) if (!keep.some(k => io(k, b) > 0.45)) keep.push(b);
+  return keep.slice(0, 30);
+}
+let lnet = null, nn = null, nnMs = 100, nnTick = 0, nnMapK = '', nnUx = null, nnVy = null;
+const nnCv = document.createElement('canvas'); nnCv.width = NNW; nnCv.height = NNH;
+const nnCtx = nnCv.getContext('2d');
+async function loadRoadNet() {
+  try {
+    lnet = await tf.loadGraphModel(await bundle('lane', 'road model'));
+    tf.dispose(lnet.execute(tf.zeros([1, NNH, NNW, 3]), NN_OUT));   // compile the GPU programs now, not mid-drive
+  } catch (e) { lnet = null; report('Road model is off: ' + (e.message || e)); }
+}
+// The network was trained on 16:9 dashcam pictures: it gets a 16:9 piece of the camera picture around what's on screen.
+async function nnRun() {
+  const [vw, vh] = srcSize(); if (!lnet || !vw) return;
+  let rw = vw, rh = vw * 9 / 16; if (rh > vh) { rh = vh; rw = vh * 16 / 9; }
+  const rx = Math.max(0, Math.min(vw - rw, crop.sx + crop.sw / 2 - rw / 2)), ry = Math.max(0, Math.min(vh - rh, crop.sy + crop.sh / 2 - rh / 2));
+  if (window.dbg?.feed) { const f = await dbg.feed(); if (f) { nn = {...f, rx, ry, rw, rh, t: nowS()}; return; } }   // test hook: network output worked out ahead of time
+  nnCtx.drawImage(mode === 'image' ? image : vid, rx, ry, rw, rh, 0, 0, NNW, NNH);
+  const t0 = performance.now();
+  const T = tf.tidy(() => {
+    const x = tf.browser.fromPixels(nnCv).toFloat().div(255).sub([0.485, 0.456, 0.406]).div([0.229, 0.224, 0.225]).expandDims(0);
+    const [d, l, g8, g16, g32] = lnet.execute(x, NN_OUT);
+    const p = t => { const [a, b] = tf.split(t, 2, 3); return b.sub(a).add(1).div(2).squeeze(); };   // 0–1, over 0.5 = paint / drivable road (each channel is already a 0–1 score)
+    return [p(l), p(d), g8, g16, g32];
+  });
+  const [ll, da, ...G] = await Promise.all(T.map(t => t.data())); tf.dispose(T);
+  nnMs = nnMs * 0.8 + (performance.now() - t0) * 0.2;
+  nn = {ll, da, rx, ry, rw, rh, t: nowS(), cars: nnBoxes(G, 0.25)};
+}
+const nnOn = () => !!(lnet && nn && nowS() - nn.t < 0.6);
+function nnMap(w, h) {             // small-frame pixel → network pixel (−1 = outside what the network saw)
+  const k = [w, h, crop.sx, crop.sy, crop.sw, crop.sh, nn.rx, nn.ry, nn.rw, nn.rh].map(v => Math.round(v)).join();
+  if (k !== nnMapK) {
+    nnMapK = k; nnUx = new Int32Array(w); nnVy = new Int32Array(h);
+    for (let x = 0; x < w; x++) { const u = Math.floor(((crop.sx + (x + 0.5) * crop.sw / w) - nn.rx) / nn.rw * NNW); nnUx[x] = u >= 0 && u < NNW ? u : -1; }
+    for (let y = 0; y < h; y++) { const v = Math.floor(((crop.sy + (y + 0.5) * crop.sh / h) - nn.ry) / nn.rh * NNH); nnVy[y] = v >= 0 && v < NNH ? v : -1; }
+  }
+  return [nnUx, nnVy];
+}
 // ---------- frames ----------
 function srcSize() { return mode === 'image' ? [image.naturalWidth, image.naturalHeight] : [vid.videoWidth, vid.videoHeight]; }
 function resize() {
@@ -503,6 +563,19 @@ async function analyze(canvas, wantEmb) {
     if (d.score < (MINS[cls] || (night ? 0.4 : 0.5)) && !d.learned && !(d.vec && classify(d.vec).sim > 0.84)) continue;
     d.cls = cls; out.push(d);
   }
+  if (nnOn() && nn.cars) {   // vehicles the road network found: confirm what the general detector saw, add what it missed
+    const vis = (a, b) => { const w = Math.min(a[0] + a[2], b[0] + b[2]) - Math.max(a[0], b[0]), h = Math.min(a[1] + a[3], b[1] + b[3]) - Math.max(a[1], b[1]); return w > 0 && h > 0 ? w * h / (a[2] * a[3]) : 0; };
+    for (const [x1, y1, x2, y2, sc] of nn.cars) {
+      if (sc < (night ? 0.35 : 0.4)) continue;
+      const X = u => (nn.rx + u * nn.rw / NNW - crop.sx) * crop.scale, Y = v => (nn.ry + v * nn.rh / NNH - crop.sy) * crop.scale;
+      const box = [X(x1), Y(y1), X(x2) - X(x1), Y(y2) - Y(y1)];
+      if (vis(box, [0, 0, cv.width, cv.height]) < 0.6 || box[1] > HOOD * cv.height) continue;   // mostly off screen, or a reflection on the hood
+      const same = out.find(d => VEH.has(d.cls) && d.cls !== 'motorcycle' && iou(d.box, box) > 0.3);
+      if (same) { same.score = Math.max(same.score, sc); continue; }
+      const f = raw.find(d => ['car', 'truck', 'bus'].includes(d.class) && iou(d.box, box) > 0.3);   // a faint guess of the general detector: keep its kind (truck, bus)
+      out.push({class: f ? f.class : 'car', cls: f ? f.class : 'car', score: sc, box, bbox: box.map(v => v / k), nn: 1});
+    }
+  }
   return {out, fv, cand: c};
 }
 // Closer looks, every other frame, taking turns: the upper middle-right (stop signs and people far ahead are too small
@@ -547,6 +620,7 @@ async function detect() {
   try {
     const now = performance.now(), selfDue = now - lastSelf > 1500, frameDue = mem.paths.length && now - lastFrameVec > 400;
     const laneDue = lanes?.conf === 1 && now - lastLane > 1000;   // learns your road's path every second on clear lanes
+    if (lnet && (nnMs < 140 || ++nnTick % 2 === 0)) await nnRun();   // the road network (a slow phone runs it every other frame: prediction carries the lines in between)
     const {out, fv, cand} = await analyze(src, !!feat && (mem.ex.length || wantVec || selfDue || frameDue || laneDue));
     try {
       const im = sctx.getImageData(0, 0, src.width, src.height);
@@ -557,7 +631,7 @@ async function detect() {
       arc = arcPlan(im, out);
     } catch (e) { lanes = null; arc = null; console.log("lanes: " + e.message); }
     // closer looks cost a second detector run: take them less often when the phone is struggling, so the frame rate holds
-    const every = detMs < 60 ? 2 : detMs < 110 ? 3 : 5;
+    const every = (detMs < 60 ? 2 : detMs < 110 ? 3 : 5) * (nnOn() ? 2 : 1);   // the road network already finds far cars: closer looks are needed less
     if (++zoomTick % every === 0) { zoomTurn++; await zoomLook(out, zoomTurn); }
     if (fv) { frameVec = fv; lastFrameVec = now; wantVec = false; }
     // ---- learning on its own while the app is open (your frozen-frame teaching always counts more) ----
@@ -797,6 +871,14 @@ function carHorizon(boxes) {
 const laneHZ = () => HZ != null && !(carHZ != null && Math.abs(carHZ - HZ) > 0.1) ? HZ : carHZ ?? Math.min(0.75, HY + 0.06);   // where to look for the horizon
 function laneEvidence(img, y0, y1, vy) {
   const w = img.width, d = img.data, E = new Float32Array(w * img.height), g = new Float32Array(w), sat = new Float32Array(w);
+  if (nnOn()) {   // the road network's paint marks
+    const [ux, vyM] = nnMap(w, img.height), P = nn.ll;
+    for (let y = Math.max(0, y0); y <= y1; y++) {
+      const v = vyM[y]; if (v < 0) continue; const o = v * NNW;
+      for (let x = 0; x < w; x++) { const u = ux[x]; if (u < 0) continue; const p = Math.max(P[o + u], u + 1 < NNW ? P[o + u + 1] : 0); if (p > NN_PAINT) E[y * w + x] = Math.min(1, (p - NN_PAINT) / (0.8 - NN_PAINT)); }
+    }
+    return E;
+  }
   for (let y = Math.max(0, y0); y <= y1; y++) {
     const o = y * w * 4; let m = 0;
     let ms = 0;
@@ -1044,6 +1126,9 @@ function findLanes(img, boxes, prev) {
   if ((weak(r) || odd(r)) && (HZ == null || laneFail > 8 || odd(r))) {   // phone remounted at a new angle: the horizon can be anywhere (straight ahead can't)
     const g = run(0.5 * h, 0.24 * h, w * laneVx, 0.1 * w, 17, 9, 2); if (g && (!r || g.J > r.J)) { r = g; pv = null; }
   }
+  // your lane has your car in it, and runs roughly ahead: lines at a steep angle are a crossing street, a stop bar or a
+  // turn bay's edge, and a lane beside you is the next lane (never draw a lane you aren't in)
+  if (r && (outside(r) || Math.abs(r.vx - ax) > 0.2 * w)) r = null;
   const q = s => Math.max(0, Math.min(1, (s - 0.12) / 0.18));
   const conf = r ? (r.sl && r.sr ? Math.min(q(r.sl), q(r.sr)) : 0.5 * q(r.sl || r.sr)) : 0;
   laneFail = !r || conf < 0.3 ? laneFail + 1 : 0;
@@ -1232,8 +1317,10 @@ function arcPlan(img, boxes) {
   roadRef = roadRef ? roadRef.map((v, k) => v + (ref[k] - v) * 0.3) : ref;
   const [rr, rg, rb] = roadRef, rl = (rr + rg + rb) / 3 + 1, cr = (rr - rg) / rl, cb = (rb - rg) / rl;
   // bottom-up: road-coloured, or smoothly continuing road from just below (far asphalt lit differently: dusk sky, headlights)
+  const NNR = nnOn() && nnMap(w, h);   // the road network's drivable road, where it has a view
   for (let y = yb; y >= y0; y--) for (let x = 0; x < w; x++) {
     const j = y * w + x; if (M[j]) continue;   // 2 = a car: road, but not yours to drive into
+    if (NNR) { const u = NNR[0][x], v = NNR[1][y]; if (u >= 0 && v >= 0) { M[j] = nn.da[v * NNW + u] > 0.5 ? 1 : 0; continue; } }
     const i = j * 4, r = d[i], g = d[i + 1], b = d[i + 2], l = (r + g + b) / 3 + 1, q = l / rl, sr = (r - g) / l, sb = (b - g) / l;
     const road = q > 0.5 && q < 1.7 && Math.abs(sr - cr) < 0.12 && Math.abs(sb - cb) < 0.14;
     const paint = q >= 1.3 && Math.abs(sr) < 0.08 && Math.abs(sb) < 0.12;   // white paint (crosswalks, stall lines) is still road
@@ -1265,16 +1352,17 @@ function arcPlan(img, boxes) {
   // close ahead is a real turn considered, and then the one way the road actually goes wins.
   let fillN = 0, fillT = 0;   // how much of the view just past the near road reads as 'road': nearly all of it = the colours tell nothing apart
   for (let y = Math.round(hz + 2); y < Math.min(yb, hz + 0.15 * h); y += 2) for (let x = 0; x < w; x += 2) { fillT++; if (M[y * w + x]) fillN++; }
-  const murky = night || fillN > fillT * 0.6 || (lanes?.conf >= 0.4 && lanes.farS >= 0.4);   // or painted road clearly carries on ahead: no reason to swing off it
+  const murky = (night && !NNR) || fillN > fillT * 0.6 || (lanes?.conf >= 0.4 && lanes.farS >= 0.4);   // or painted road clearly carries on ahead: no reason to swing off it
   const open = drive(0, true), turnCost = open >= 18 ? 60 : open >= 12 ? 30 : 8;
   // already turning (the scene is sliding sideways steadily): the path ahead keeps bending the same way
   const kPred = fusedK() ?? 0;
   // a car driving ahead on your way (steady, not changing lanes) shows where the road goes: arcs through it are preferred
   const latAt = (k, k2, Z) => { let s = 0, P = pos(k, 0, k2); while (s < 45 && P[1] < Z) { s += 0.5; P = pos(k, s, k2); } return P[1] >= Z ? P[0] : null; };
   const ld = leadOK() && lead.Z < 35 ? {X: lead.X, Z: lead.Z} : null;
+  const openAhead = NNR && drive(0, true) >= 18;   // the road runs on straight ahead (through an intersection): a side street is no reason to turn
   for (const k of ARC_KS) for (const dk of [-0.09, -0.06, -0.03, 0, 0.03, 0.06, 0.09]) {
     const k2 = k + dk; if (Math.abs(k2) > 0.155) continue;
-    if (murky && Math.abs(k) > 0.034 && !turning()) continue;   // road surface can't be told from the rest (night, glare): no sharp turn called before it starts
+    if ((murky || openAhead) && Math.abs(k) > 0.034 && !turning()) continue;   // road surface can't be told from the rest (night, glare): no sharp turn called before it starts
     const L = drive(k, true, k2), J = Math.min(L, 26) - 30 * Math.abs(k - arcK) - turnCost * Math.abs(k - kPred) - Math.max(0, Math.abs(k - kPred) - 0.03) * turnCost * 2 - 20 * Math.abs(k2 - arcK2) - 12 * Math.abs(dk) - (L <= ARC_S1 && dk ? 1 : 0);   // far, steady, not swerving for nothing: a car parked at the end of the aisle is stopped for, not dodged
     const J2 = ld ? (() => { const x = latAt(k, k2, ld.Z); return x == null ? -4 : 6 * Math.max(0, 1 - Math.abs(x - ld.X) / 1.5); })() : 0;
     if (!best || J + J2 > best.J) best = {J: J + J2, k, k2, L};
@@ -1392,10 +1480,11 @@ function drawBoxes() {
     for (let i = 0; i < 4; i++) o.box[i] += (o.target[i] + (o.vel ? o.vel[i] * ahead : 0) - o.box[i]) * 0.35;
     ctx.globalAlpha = o.miss ? 0.5 : 1;
     const [x, y, w, h] = o.box, col = COL[o.cls];
-    ctx.lineWidth = (o === blocker ? 5 : 3) * d; ctx.strokeStyle = col; ctx.setLineDash(o.learned ? [8 * d, 6 * d] : []);
-    rr(x, y, w, h, 6 * d); ctx.stroke(); ctx.setLineDash([]);
+    const small = h < cv.height * 0.07 && o !== blocker;   // far away: a thin box, no tag (a row of tags over distant traffic hides the road)
+    ctx.lineWidth = (o === blocker ? 5 : small ? 1.5 : 3) * d; ctx.strokeStyle = col; ctx.setLineDash(o.learned ? [8 * d, 6 * d] : []);
+    rr(x, y, w, h, (small ? 3 : 6) * d); ctx.stroke(); ctx.setLineDash([]);
     const m = dist(o);
-    label(x, y, `${o === blocker && showPath ? 'Ahead · ' : ''}${NAME[o.cls]} ${Math.round(o.score * 100)}%${isFinite(m) && m < 200 ? ` · ~${Math.round(m)} m` : ''}`, col, d);
+    if (!small) label(x, y, `${o === blocker && showPath ? 'Ahead · ' : ''}${NAME[o.cls]} ${Math.round(o.score * 100)}%${isFinite(m) && m < 200 ? ` · ~${Math.round(m)} m` : ''}`, col, d);
   }
   ctx.globalAlpha = 1;
 }
@@ -1865,6 +1954,9 @@ if (location.hash === '#dbg') window.dbg = {   // test hook: run one picture thr
     x.putImageData(im, 0, 0); return c.toDataURL(); },
   state() { return JSON.stringify({l: lanes && {tw: lanes.tw, c: lanes.c, conf: lanes.conf, sl: lanes.sl, sr: lanes.sr, xl: lanes.xl, xr: lanes.xr, vx: lanes.vx, vy: lanes.vy, w: lanes.w, h: lanes.h}, path, hood: HOOD, night, nightLvl, carHZ, HZ, arc: arc && {k: arc.k, L: arc.L, road: arc.road, murky: arc.murky, el: arc.el, er: arc.er}, laneMode, egoDx, egoRate, egoTurn, miss: lanes?.miss, farS: lanes?.farS, drv, lead: lead && {Z: lead.Z, X: lead.X, off: lead.off, vOff: lead.vOff, n: lead.n, ok: leadOK()}}); },
   reset() { lanes = null; },
+  async feed() { if (!this.nnUrl) return null; const b = new Uint8Array(await (await fetch(this.nnUrl)).arrayBuffer()), n = NNW * NNH, ll = new Float32Array(n), da = new Float32Array(n);
+    for (let i = 0; i < n; i++) { ll[i] = b[i] / 255; da[i] = b[n + i] / 255; }
+    const cars = await (await fetch(this.nnUrl.replace('.bin', '.json'))).json(); return {ll, da, cars}; },
 };
 try { navigator.serviceWorker?.register('sw.js'); } catch (e) {}
 load(); path = baseShape(); stats(); retrain();
