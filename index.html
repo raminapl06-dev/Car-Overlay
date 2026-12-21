@@ -944,7 +944,7 @@ function arcPlan(img, boxes) {
   const drive = (k, carsOk) => {          // how far (m) a car-wide box gets along this arc
     let s = 0, bad = 0, last = 0, badY = 1e9;
     for (; s < 45; s += 0.5) {
-      if (Math.abs(k * s) > 0.7) break;   // past ~40° of turn it's out of view: don't guess
+      if (Math.abs(k * s) > 0.45) break;   // past ~25° of turn it's out of view: don't guess
       const [X, Z] = pos(k, s); if (Z <= Z0 * 0.9) break;
       const [x, y] = proj(X, Z); if (y < y0 + 1) { last = s; break; }   // reached the horizon: as far as we can see
       const hw = f * 0.95 / Z; let n = 0;
