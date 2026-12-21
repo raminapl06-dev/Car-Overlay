@@ -547,9 +547,10 @@ async function detect() {
       const im = sctx.getImageData(0, 0, src.width, src.height);
       if (!setting) updateHood(im);
       checkNight(im);
+      egoMotion(im);
       lanes = findLanes(im, out, lanes);
       arc = arcPlan(im, out);
-    } catch (e) { lanes = null; arc = null; }
+    } catch (e) { lanes = null; arc = null; console.log("lanes: " + e.message); }
     // closer looks cost a second detector run: take them less often when the phone is struggling, so the frame rate holds
     const every = detMs < 60 ? 2 : detMs < 110 ? 3 : 5;
     if (++zoomTick % every === 0) { zoomTurn++; await zoomLook(out, zoomTurn); }
@@ -572,11 +573,14 @@ async function detect() {
       if (now - lastFar > 1000 && !mem.ex.some(e => cos(e.v, d.vec) > 0.97)) { mem.ex.push({c: t.cls, u: 0, v: d.vec}); lastFar = now; dirty = true; }
     }
     track(out);
+    updateLead(dets, lanes && lanes.conf >= 0.3 ? lanes : null); lanes = followLead(lanes);   // the car ahead: a second opinion on where the lane goes
     // painted lanes win on a real road; anywhere else (parking lots, worn paint, curves with no lines) the arc leads
-    const roadOK = night || !arc || arc.road >= 25, laneM = lanes ? (lanes.xr - lanes.xl) / Math.max(1, lanes.yb - lanes.vy) * CAM_H : 0;
-    if (lanes && (laneM < 2.4 || laneM > 5.5)) lanes.conf = Math.min(lanes.conf, 0.3);   // not a lane a car drives in (parking stall lines, the whole lot)
-    if (lanes && lanes.conf >= 0.45 && lanes.sl && lanes.sr && roadOK) { laneMode = true; laneHold = 8; }
-    else laneMode = laneMode && lanes && lanes.conf >= 0.15 && roadOK && --laneHold > 0;   // a flicker of weak paint doesn't flip back and forth
+    // road visibly ends close ahead (curb, median): it's a turn, lane lines don't lead there
+    const roadOK = !arc || arc.road >= (night ? 12 : 25) || (lanes?.conf >= 0.9 && arc.road >= 15) || (lanes?.farS >= 0.25 && arc.road >= 8), laneM = lanes ? (lanes.xr - lanes.xl) / Math.max(1, lanes.yb - lanes.vy) * CAM_H : 0;
+    if (lanes && (laneM < 2.4 || laneM > (lanes.farS >= 0.4 ? 6.6 : 5.5))) lanes.conf = Math.min(lanes.conf, 0.3);   // (a wide lane whose lines run on far ahead is still a road lane)   // not a lane a car drives in (parking stall lines, the whole lot)
+    if (turning() && (Math.abs(egoRate) >= 0.18 || !(lanes?.conf >= 0.9))) laneMode = false;   // a junction turn (or a bend with no clear paint): the old lane's lines don't lead where you're going; a ramp with clear paint keeps its lines
+    else if (lanes && lanes.conf >= 0.45 && !lanes.miss && lanes.sl && lanes.sr && roadOK) { laneMode = true; laneUntil = nowS() + LANE_PREDICT_S; }
+    else laneMode = laneMode && lanes && lanes.conf >= 0.15 && roadOK && nowS() < laneUntil;   // through an intersection or a flicker of weak paint the lane carries on, predicted
     if (!editing) { const p = laneMode ? lanePath(predictPath(frameVec)) : arc ? arcPath(predictPath(frameVec), arc, 1) : straightPath(predictPath(frameVec)); for (const k in DEF) path[k] += (p[k] - path[k]) * 0.5; }
     // clear lane lines on both sides: remember how the path runs on this kind of road, for when the paint is worn
     if (laneDue && fv && lanes?.conf === 1 && !blocker) {
@@ -592,21 +596,28 @@ async function detect() {
   busy = false;
 }
 function track(out) {
-  const used = new Set();
+  const used = new Set(), sh = egoDx * cv.width / src.width, t0 = nowS();
+  for (const t of tracks) {   // predict where each car is now: its own motion plus the car's turning, so it is matched (and drawn) there
+    const dt = Math.min(0.5, t0 - (t.at || t0)), v = t.vel || [0, 0, 0, 0];
+    t.target = t.target.map((x, i) => x + v[i] * dt + (i === 0 ? sh : 0)); if (t.box) t.box[0] += sh; t.at = t0;
+  }
   for (const d of out) {
     let bi = -1, bv = 0.25;
     tracks.forEach((t, i) => { if (!used.has(i)) { const v = iou(t.target, d.box); if (v > bv) { bv = v; bi = i; } } });
     const fields = {target: d.box, score: d.score, learned: d.learned, miss: 0};
     if (d.zoom) fields.zoom = 1; else if (!d.learned) fields.zoom = 0;
     let t;
-    if (bi >= 0) { t = tracks[bi]; used.add(bi); Object.assign(t, fields); if (d.vec) t.vec = d.vec; }
+    if (bi >= 0) { t = tracks[bi]; used.add(bi); const dt = Math.max(0.03, egoDt), pv = t.target;
+      const v = d.box.map((x, i) => Math.max(-cv.width, Math.min(cv.width, (x - pv[i]) / dt)));   // what the prediction missed by: its own motion
+      t.vel = (t.vel || [0, 0, 0, 0]).map((x, i) => (x + v[i] * 0.5) * 0.7);
+      Object.assign(t, fields); if (d.vec) t.vec = d.vec; }
     else { t = {box: d.box.slice(), vec: d.vec, votes: {}, ...fields}; tracks.push(t); used.add(tracks.length - 1); }
     for (const k in t.votes) t.votes[k] *= 0.6;                 // label = recent majority, so it doesn't flicker
     t.votes[d.cls] = (t.votes[d.cls] || 0) + 1;
     if (d.score >= 0.7 && !d.learned) t.sure = (t.sure || 0) + 1;
     t.cls = Object.keys(t.votes).reduce((a, b) => t.votes[a] >= t.votes[b] ? a : b);
   }
-  tracks.forEach((t, i) => { if (!used.has(i)) t.miss++; });
+  tracks.forEach((t, i) => { if (!used.has(i)) { t.miss++; if (t.vel) t.vel = t.vel.map(x => x * 0.6); } });
   tracks = tracks.filter(t => t.miss < (t.zoom ? 7 : 3));   // a closer look only comes round every 6 frames
   dets = tracks;
 }
@@ -682,12 +693,65 @@ function drawPath(p, tEnd) {
   ctx.fillStyle = g; ctx.fill(); ctx.strokeStyle = 'rgba(120,175,255,.95)'; ctx.lineWidth = 4 * d; ctx.stroke();
 }
 
+// The arc drawn as a true strip on the ground (a car wide), so a full turn looks like a turn, not a sideways fin.
+// It stops where the path is cut short (a person or stop sign ahead) just like the normal path.
+function drawRibbon(A, p, tEnd) {
+  const W = cv.width, H = cv.height, f = focal(), hz = A.hz * H, cx0 = A.cx0 * W, Z0 = f * CAM_H / (HOOD * H - hz), d = cv.width / innerWidth;
+  const cutY = tEnd < 0.999 ? bez(p, tEnd)[1] : -1, Lp = [], Rp = [];
+  for (let s = 0; s <= A.L + 1e-6; s += 0.25) {
+    const [X, Z] = arcPos(A.k, A.k2 ?? A.k, Math.min(s, A.L), Z0), th = arcHead(A.k, A.k2 ?? A.k, s), cs = Math.cos(th), sn = Math.sin(th);
+    const pt = (dx) => { const Xe = X + dx * cs, Ze = Z - dx * sn; return Ze > 0.5 ? [cx0 + f * Xe / Ze, hz + f * CAM_H / Ze] : null; };
+    const l = pt(-1.0), r = pt(1.0); if (!l || !r) break;
+    if (cutY > 0 && (l[1] + r[1]) / 2 < cutY) break;
+    Lp.push(l); Rp.push(r);
+  }
+  if (Lp.length < 2) return;
+  const e = Math.min(...Lp.map(q => q[1]), ...Rp.map(q => q[1])), g = ctx.createLinearGradient(0, H, 0, e);
+  g.addColorStop(0, 'rgba(47,123,255,.6)'); g.addColorStop(1, 'rgba(47,123,255,.25)');
+  ctx.beginPath(); Lp.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)); Rp.reverse().forEach(([x, y]) => ctx.lineTo(x, y)); ctx.closePath();
+  ctx.fillStyle = g; ctx.fill(); ctx.strokeStyle = 'rgba(120,175,255,.95)'; ctx.lineWidth = 4 * d; ctx.stroke();
+}
 // ---------- lane markings ----------
 // Lane paint is found as thin stripes that are brighter OR darker than the road right beside them (white paint on dark
 // asphalt, and the dark-edged dashes you get on light concrete). The two lines of your lane are fitted together as one
 // model: both run toward the same vanishing point on the horizon, a lane apart, with a shared bend for curves. That keeps
 // them off cars and off random edges. Car boxes are blanked out first. Starting values come from highway driving footage
 // (your lane is ~2.7x as wide at the bottom as the bottom is below the horizon); after that it tracks frame to frame.
+// Prediction: how the car itself is moving.
+// The scene above the road (poles, buildings, lights, trees) slides sideways in the picture when the car turns. Matching
+// that strip with the last frame gives the turn rate. Everything that is held through a gap (lane lines across an
+// intersection, the path in a turn, cars between detections) is carried along with it, so it stays where the road is.
+let egoPrev = null, egoDx = 0, egoRate = 0, egoT = 0, egoTurn = 0, egoDt = 0.1;   // egoDx: small-frame px the scene slid right (= turning left); egoRate: rad/s, + = left
+let clockS = null, egoRaw = [];                                                    // test hook: fixed clock for clips
+const nowS = () => clockS ?? performance.now() / 1000;
+// Your speed (from the phone's location, if you allow it) turns the turning rate into how tight the turn is.
+let gpsV = null, gpsAt = 0, gpsWatch = null;
+function startSpeed() {
+  if (gpsWatch != null || !navigator.geolocation) return;
+  try { gpsWatch = navigator.geolocation.watchPosition(p => { if (p.coords.speed != null && p.coords.speed >= 0) { gpsV = p.coords.speed; gpsAt = nowS(); } }, () => {}, {enableHighAccuracy: true, maximumAge: 1000}); } catch (e) {}
+}
+const speedNow = () => gpsV != null && nowS() - gpsAt < 5 ? Math.max(2, gpsV) : 5;   // no location: a junction-turn speed
+const turning = () => Math.abs(egoTurn) >= 2 && Math.abs(egoRate) > 0.12;          // the car is turning steadily right now
+function egoMotion(img) {
+  const w = img.width, h = img.height, d = img.data, hz = HZ ?? carHZ ?? HY, t = nowS();
+  const y0 = Math.max(1, Math.round(h * Math.max(0.04, hz - 0.32))), y1 = Math.round(h * Math.max(0.12, hz - 0.02));
+  const P = new Float32Array(w);
+  for (let y = y0; y < y1; y += 2) { let o = y * w * 4; for (let x = 1; x < w; x++) { const i = o + x * 4; P[x] += Math.abs(d[i] + d[i + 1] + d[i + 2] - d[i - 4] - d[i - 3] - d[i - 2]); } }
+  let m = 0; for (let x = 0; x < w; x++) m += P[x]; m = m / w + 1; for (let x = 0; x < w; x++) P[x] = Math.min(4, P[x] / m);
+  const prev = egoPrev, dt = Math.max(0.02, Math.min(1, t - egoT)); egoPrev = P; egoT = t; egoDx = 0; egoDt = dt;
+  if (!prev || prev.length !== w) return;
+  const R = Math.round(w * 0.16), S = [];
+  for (let s = -R; s <= R; s++) { let e = 0, n = 0; for (let x = R; x < w - R; x += 1) { e += Math.abs(P[x] - prev[x - s]); n++; } S.push(e / n); }
+  let bi = 0; for (let i = 1; i < S.length; i++) if (S[i] < S[bi]) bi = i;
+  const sorted = S.slice().sort((a, b) => a - b), med = sorted[S.length >> 1];
+  if (!(S[bi] < med * 0.8)) { egoRate *= 0.7; egoRaw = []; return; }   // nothing to lock onto (open sky, fog): don't guess
+  let sub = 0; if (bi > 0 && bi < S.length - 1) { const a = S[bi - 1], b = S[bi], c = S[bi + 1], q = a - 2 * b + c; if (q > 0) sub = Math.max(-0.5, Math.min(0.5, (a - c) / (2 * q))); }
+  egoRaw.push(bi - R + sub); if (egoRaw.length > 3) egoRaw.shift();
+  egoDx = egoRaw.length < 3 ? 0 : egoRaw.slice().sort((a, b) => a - b)[1];   // a one-frame jolt (bump, flare) is not a turn
+  const f = focal() * w / cv.width, r = Math.atan(egoDx / f) / dt;
+  egoRate += (r - egoRate) * 0.6;
+  { const g = Math.sign(egoRate); egoTurn = Math.abs(egoRate) > 0.1 ? (Math.sign(egoTurn) === g ? Math.max(-9, Math.min(9, egoTurn + g)) : g) : 0; }   // frames in a row turning the same way
+}
 let lanes = null, HZ = null;              // HZ: horizon height found from the lane lines (share of screen), or null
 const LANEKEY = 'caroverlay.lane';
 let laneRatio = 2.7, laneVx = 0.5, lastLaneSave = 0;
@@ -810,8 +874,101 @@ function bestPair(E, M, w, L, pv, step) {
   for (const r of PR) { const xl = r.x - W0, J = r.s + 0.06 + cons(xl, r.x) - 0.1 - side(xl, r.x); if (!best || J > best.J) best = {J, xl, xr: r.x, sl: 0, sr: r.s}; }
   return best;
 }
+function shiftLanes(La, dx) {        // the car turned: the lines slide across the picture by the same amount
+  if (!La || !dx) return La;
+  const q = {...La, vx: La.vx + dx, xl: La.xl + dx, xr: La.xr + dx};
+  for (const s of ['nl', 'nr']) if (La[s]) q[s] = {...La[s], x: La[s].x + dx};
+  if (La.pend) q.pend = shiftLanes(La.pend, dx);
+  return q;
+}
+const LANE_PREDICT_S = 3;          // seconds the lines are carried on through a gap in the paint (an intersection, worn paint)
+function carMask(w, h, boxes) {
+  const M = new Uint8Array(w * h), kb = w / cv.width;
+  for (const o of boxes) { if (o.miss || o.cls === 'stop sign') continue; const b = o.target || o.box;
+    const x0 = Math.max(0, Math.floor(b[0] * kb) - 1), x1 = Math.min(w - 1, Math.ceil((b[0] + b[2]) * kb) + 1), y1 = Math.min(h - 1, Math.ceil((b[1] + b[3]) * kb) + 1);
+    for (let y = Math.max(0, Math.floor(b[1] * kb)); y <= y1; y++) M.fill(1, y * w + x0, y * w + x1 + 1); }
+  return M;
+}
+// Crossing an intersection: no paint close by, but the lines carry on across the road on the far side. Look for them
+// there (far rows only, near where the predicted lane says they should be) and join the predicted lane up to them.
+function farLine(E, M, w, yb, L, xb, c) {   // paint score on the far half of a line only
+  let s = 0, n = 0, tot = 0;
+  for (let y = Math.ceil(L.vy + (yb - L.vy) * 0.1); y <= L.vy + (yb - L.vy) * 0.5; y++) { tot++;
+    const u = (y - L.vy) / (yb - L.vy), xi = Math.round(L.vx + (xb - L.vx) * u + c * (1 - u) * (1 - u)); if (xi < 2 || xi >= w - 2) continue;
+    const r = y * w + xi; if (M[r]) continue; s += Math.max(E[r - 1], E[r], E[r + 1]); n++; }
+  return n >= Math.max(5, tot * 0.4) ? s / n : 0;
+}
+function farBridge(img, boxes, La) {
+  const w = img.width, yb = La.yb, E = laneEvidence(img, Math.floor(La.vy), yb, La.vy), M = carMask(w, img.height, boxes);
+  const far = (L, xb, c) => farLine(E, M, w, yb, L, xb, c);
+  let best = null;
+  for (let dv = -0.04; dv <= 0.0401; dv += 0.01) for (let dc = -0.04; dc <= 0.0401; dc += 0.02) {
+    const L = {vx: La.vx + dv * w, vy: La.vy}, c = La.c + dc * w;
+    for (let dl = -0.05; dl <= 0.0501; dl += 0.025) for (let dr = -0.05; dr <= 0.0501; dr += 0.025) {
+      const sl = far(L, La.xl + dl * w, c), sr = far(L, La.xr + dr * w, c), J = Math.min(sl, sr) - Math.abs(dv) - Math.abs(dc) * 0.5;
+      if (!best || J > best.J) best = {J, sl, sr, vx: L.vx, c, xl: La.xl + dl * w, xr: La.xr + dr * w};
+    }
+  }
+  if (!best || Math.min(best.sl, best.sr) < 0.2) return null;
+  const g = 0.5, q = {...La, far: 1, held: Math.max(0, La.held - egoDt * 2), conf: Math.max(La.conf, 0.5)};   // seen ahead: the prediction is confirmed
+  for (const k of ['vx', 'c', 'xl', 'xr']) q[k] = La[k] + (best[k] - La[k]) * g;
+  return q;
+}
+// Following the car in front. The car driving ahead of you in your lane shows where the road goes when the paint doesn't
+// (intersections, worn lines, the dark). It is watched over time: its sideways drift against your lane is measured, and
+// while it is changing lanes, turning off or swerving it is ignored for a while. A steady lead gives the road's bend
+// (curvature from where it sits: k = 2·X / Z²), smoothed over time, and that bends the predicted lane and the path.
+let lead = null;   // {t: its track, X, Z, k, off (m from your lane centre), vOff (m/s), n (steady frames), badUntil}
+function leadTrack(list, La) {
+  const f = focal(), H = cv.height, hz = (La ? La.vy / La.h : horizon()) * H, cx = (La ? (laneAtY(La.yb, La)[0] / La.w) : laneVx) * cv.width;
+  let best = null;
+  for (const o of list) {
+    if (o.miss || !['car', 'truck', 'bus', 'motorcycle'].includes(o.cls)) continue;
+    const b = o.target || o.box, yB = b[1] + b[3], xC = b[0] + b[2] / 2; if (yB <= hz + 2 || yB >= HOOD * H) continue;
+    const Z = f * CAM_H / (yB - hz); if (Z < 4 || Z > 60) continue;
+    let X = (xC - cx) * Z / f, off = X;
+    if (La) { const k = La.w / cv.width, [c, hw] = laneAtY(yB * k, La), wM = 2 * hw / k * Z / f; off = (xC - c / k) * Z / f; if (Math.abs(off) > wM * 0.75) continue; }   // in your lane (or nearly)
+    else if (Math.abs(X - (lead?.k || 0) * Z * Z / 2) > 2) continue;
+    if (!best || Z < best.Z) best = {t: o, X, Z, off};
+  }
+  return best;
+}
+function updateLead(list, La) {
+  const c = leadTrack(list, La), now = nowS();
+  if (!c) { if (lead && ++lead.gone > 4) lead = null; else if (lead) lead.n = Math.max(0, lead.n - 1); return; }
+  if (!lead || lead.t !== c.t) { lead = {...c, k: 2 * c.X / (c.Z * c.Z), vOff: 0, n: 0, gone: 0, badUntil: 0}; return; }
+  const dt = Math.max(0.03, egoDt), v = (c.off - lead.off) / dt;
+  lead.vOff += (v - lead.vOff) * 0.5;
+  const wM = 3.6;   // a typical lane
+  if (Math.abs(lead.vOff) > 0.6 || Math.abs(c.off) > wM * 0.45) { lead.badUntil = now + 2; lead.n = 0; }   // changing lanes, turning off, swerving: don't follow
+  const kObs = 2 * c.X / (c.Z * c.Z);
+  Object.assign(lead, {X: c.X, Z: c.Z, off: c.off, gone: 0, n: lead.n + 1, k: lead.k + (kObs - lead.k) * 0.3});
+}
+const leadOK = () => lead && lead.n >= 3 && nowS() > lead.badUntil;
+// One guess at how the road bends, from everything that knows: your own turning (the scene swinging past, and your speed)
+// and the car ahead (where it sits). They check each other: a lead that bends against a clear turn of yours is not
+// followed (it's turning off), and while you go straight a lead drifting sideways only counts a little.
+function fusedK() {
+  const t = turning(), kE = t ? Math.max(-0.13, Math.min(0.13, -egoRate / speedNow())) : 0, ok = leadOK();
+  if (!t && !ok) return null;
+  if (!ok) return kE;
+  const kL = Math.max(-0.13, Math.min(0.13, lead.k));
+  if (t && Math.sign(kL) !== Math.sign(kE) && Math.abs(kL - kE) > 0.03) return kE;   // it's going somewhere else
+  const wE = t ? 1 : 0.5, wL = Math.min(1, lead.n / 6);
+  return (wE * kE + wL * kL) / (wE + wL);
+}
+function followLead(La) {
+  if (!La || !leadOK() || !(La.miss || La.conf < 0.7)) return La;
+  // where the lead sits in the picture vs the lane's centre there: bend the predicted lane a little toward it each frame
+  const k = La.w / cv.width, f = focal(), yB = (lead.t.target[1] + lead.t.target[3]) * k, u = (yB - La.vy) / (La.yb - La.vy);
+  if (u <= 0.05 || u >= 1) return La;
+  const xC = (lead.t.target[0] + lead.t.target[2] / 2) * k, want = (xC - laneAtY(yB, La)[0]) / Math.max(0.15, (1 - u) * (1 - u));
+  const dc = Math.max(-0.03 * La.w, Math.min(0.03 * La.w, want * 0.35));
+  return {...La, c: Math.max(-0.12 * La.w, Math.min(0.12 * La.w, La.c + dc)), lead: 1};
+}
 function findLanes(img, boxes, prev) {
   carHorizon(boxes);
+  if (prev && prev.w === img.width) prev = shiftLanes(prev, egoDx);   // predict first: where last frame's lines are now
   const CS = prev ? [-0.04, 0, 0.04] : [-0.06, 0, 0.06];
   const w = img.width, h = img.height, yb = Math.min(h - 1, Math.round(HOOD * h) - 2);
   let pv = prev && prev.w === w && prev.yb === yb ? prev : null;
@@ -843,17 +1000,19 @@ function findLanes(img, boxes, prev) {
       const c = k * w * 0.01, s = lineScore(E, M, w, L, best.xl, c, step) + lineScore(E, M, w, L, best.xr, c, step) - Math.abs(c) / w * 1.5 - (pv ? Math.abs(c - pv.c) / w * 1.5 : 0);
       if (s > bs) { bs = s; bc = c; }
     }
-    const tw = fitTwist(E, M, w, {...L, c: bc}, best.xl, best.xr, best.sl > 0, best.sr > 0, pv && pv.tw);
+    let tw = fitTwist(E, M, w, {...L, c: bc}, best.xl, best.xr, best.sl > 0, best.sr > 0, pv && pv.tw);
+    // a real bend changes smoothly from one height to the next; a sharp kink between neighbouring heights is glare or a crack
+    if (tw) { const lw = best.xr - best.xl; tw = tw.map((v, k) => { const n = k < tw.length - 1 ? tw[k + 1] : 0, lim = lw * (TWU[k + 1] ?? 0.86) * 0.35 + Math.abs(n) * 0.6 + lw * 0.04; return Math.max(n - lim, Math.min(n + lim, v)); }); }
     return {...best, E, M, c: bc, tw, sl: best.sl && lineScore(E, M, w, L, best.xl, bc, 1), sr: best.sr && lineScore(E, M, w, L, best.xr, bc, 1)};
   };
   let r = null;
   if (pv) r = run(pv.vy, 0.03 * h, pv.vx, 0.05 * w, 5, 7, 1);
   // a lane that doesn't contain the straight-ahead point can't be yours (it's the shoulder or the next lane over)
-  const ax = w * laneVx, odd = q => ax < q.xl + 0.03 * w || ax > q.xr - 0.03 * w || Math.abs(q.vx - ax) > 0.08 * w;
+  const ax = w * laneVx, outside = q => !!q && (ax < q.xl + 0.03 * w || ax > q.xr - 0.03 * w), odd = q => !!q && (ax < q.xl + 0.03 * w || ax > q.xr - 0.03 * w || Math.abs(q.vx - ax) > 0.08 * w);
   let force = false;
   if (pv && r && (++laneTick % 10 === 0 || odd(r))) {        // every so often look again from scratch, in case tracking settled on the wrong thing
     const keep = pv; pv = null; const g = run(laneHZ() * h, 0.06 * h, ax, 0.2 * w, 7, 9, 2); pv = keep;
-    if (g && g.J > r.J + 0.12) { force = odd(r) && !odd(g); r = g; pv = null; }   // stuck on the wrong lane: move straight away
+    if (g && (g.J > r.J + 0.12 || (outside(r) && !odd(g) && g.J > r.J - 0.15))) { force = odd(r) && !odd(g); r = g; pv = null; }   // you changed lanes: your new lane wins even if it's a bit fainter   // stuck on the wrong lane: move straight away
   }
   if (!r || Math.max(r.sl, r.sr) < 0.15) { pv = null; r = run(laneHZ() * h, (HZ == null ? 0.12 : 0.06) * h, w * laneVx, 0.2 * w, 9, 11, 2); }
   const weak = q => !q || (q.sl && q.sr ? Math.min(q.sl, q.sr) : 0.5 * Math.max(q.sl, q.sr)) < 0.2;
@@ -863,7 +1022,14 @@ function findLanes(img, boxes, prev) {
   const q = s => Math.max(0, Math.min(1, (s - 0.12) / 0.18));
   const conf = r ? (r.sl && r.sr ? Math.min(q(r.sl), q(r.sr)) : 0.5 * q(r.sl || r.sr)) : 0;
   laneFail = !r || conf < 0.3 ? laneFail + 1 : 0;
-  if (!r || conf < 0.15) { if (prev && (prev.miss || 0) < 4) return {...prev, miss: (prev.miss || 0) + 1, conf: prev.conf * 0.7}; return null; }
+  if (!r || conf < 0.15) {   // no paint here (intersection, worn lines): keep predicting the lane ahead, moved with the car's own turning
+    const held = (prev?.held || 0) + egoDt, yawH = (prev?.yawH || 0) + egoRate * egoDt;
+    if (prev && held < LANE_PREDICT_S && Math.abs(yawH) < 0.35 && !outside(prev)) {   // (a lane you've moved out of isn't carried on)
+      const q = {...prev, miss: (prev.miss || 0) + 1, held, yawH, conf: prev.conf * Math.exp(-egoDt / 1.6), far: 0};
+      return farBridge(img, boxes, q) || q;
+    }
+    return null;   // turned off onto another road (or lost it for too long): that lane is gone
+  }
   let out = {w, h, yb, vx: r.vx, vy: r.vy, xl: r.xl, xr: r.xr, c: r.c, tw: r.tw, sl: r.sl, sr: r.sr, conf, miss: 0};
   if (prev && prev.w === w && prev.yb === yb && !force) {
     const near = (a, b) => Math.abs(a.xl - b.xl) < 0.12 * w && Math.abs(a.xr - b.xr) < 0.12 * w && Math.abs(a.vy - b.vy) < 0.06 * h;
@@ -872,6 +1038,7 @@ function findLanes(img, boxes, prev) {
       return {...prev, miss: (prev.miss || 0) + 1, conf: prev.conf * 0.8, pend: out};
     }
   }
+  if (r.E) out.farS = Math.max(farLine(r.E, r.M, w, yb, out, out.xl, out.c), farLine(r.E, r.M, w, yb, out, out.xr, out.c));   // paint carries on far ahead: a real road, not a turn bay ending at a curb
   // the lanes beside yours: same meeting point, same bends, about a lane further out, if there's paint there
   if (r.E && out.sl && out.sr && conf >= 0.45) {
     const W1 = out.xr - out.xl, Lg = {vx: out.vx, vy: out.vy, yb, c: out.c};
@@ -926,12 +1093,12 @@ function smoothShow(o, n) {             // glide the drawn lines between detecti
 function drawLanes(La, lw) {
   if (!La) return;
   const k = cv.width / La.w;
-  ctx.strokeStyle = '#7dffb0'; ctx.lineWidth = lw; ctx.setLineDash([]); ctx.globalAlpha = 0.85 * 0.6 ** (La.miss || 0);
+  ctx.strokeStyle = '#7dffb0'; ctx.lineWidth = lw; ctx.setLineDash([]); ctx.globalAlpha = 0.85 * Math.max(0.45, 1 - (La.held || 0) / 4);   // predicted through a gap: a little fainter, never gone
   const a0 = ctx.globalAlpha;
   for (const [xb, sc, side] of [[La.xl, La.sl], [La.xr, La.sr], [La.nl?.x, 1, 1], [La.nr?.x, 1, 1]]) {
     if (xb == null) continue;
     ctx.globalAlpha = side ? a0 * 0.45 : a0; ctx.lineWidth = side ? lw * 0.6 : lw;   // the lanes next to yours: thinner and fainter
-    ctx.setLineDash(sc ? [] : [10 * lw / 3, 8 * lw / 3]);       // dashed: not seen, placed a lane-width from the other line
+    if (!side && !sc) ctx.globalAlpha = a0 * 0.7;               // not seen (worn paint): placed a lane-width from the other line, a little fainter, so your lane always shows both sides
     ctx.beginPath();
     for (let i = 0; i <= 24; i++) { const y = La.vy + (La.yb - La.vy) * (0.15 + 0.85 * i / 24), x = laneX(La, xb, y) * k; i ? ctx.lineTo(x, y * k) : ctx.moveTo(x, y * k); }
     ctx.stroke();
@@ -998,7 +1165,7 @@ function solve3(A, b) {   // 3×3 linear system by Cramer's rule
 // the camera height and horizon, then a fan of smooth arcs (gentle left … straight … gentle right) is driven forward,
 // a car-width wide. The arc that gets furthest before it would leave the road wins, with a preference for the arc it
 // chose last time so it doesn't swing about. Blue follows that arc; the green lines are the road edges beside it.
-let arc = null, arcK = 0, arcK2 = 0, arcShow = null, laneMode = false, laneHold = 0;
+let arc = null, arcK = 0, arcK2 = 0, arcShow = null, laneMode = false, laneUntil = 0;
 // Two-part arc: bends one way for the first stretch, then can bend more, less or the other way (S-bends, a road that
 // straightens out after a turn, or one that starts turning halfway). Heading and position along it, from the hood.
 const ARC_S1 = 9;   // metres of the first part
@@ -1010,7 +1177,7 @@ function arcPos(k1, k2, s, Z0) {
   const [X1, Z1] = seg(k1, 0, 0, 0, Z0, ARC_S1);
   return seg(k2, ARC_S1, k1 * ARC_S1, X1, Z1, s - ARC_S1);
 }
-const ARC_KS = Array.from({length: 21}, (_, i) => (i - 10) * 0.01);   // curvature, 1/m (tightest = 10 m radius)
+const ARC_KS = Array.from({length: 25}, (_, i) => (i - 12) * 0.011);   // curvature, 1/m (tightest ≈ 7.5 m radius: a full turn at a junction)
 function arcPlan(img, boxes) {
   const w = img.width, h = img.height, d = img.data, kb = w / cv.width;
   const yb = Math.min(h - 2, Math.round(HOOD * h) - 2), hz = horizon() * h, f = focal() * kb, cx0 = w * laneVx;
@@ -1045,7 +1212,7 @@ function arcPlan(img, boxes) {
   const drive = (k, carsOk, k2 = k) => {          // how far (m) a car-wide box gets along this arc
     let s = 0, bad = 0, last = 0, badY = 1e9;
     for (; s < 45; s += 0.5) {
-      if (Math.abs(arcHead(k, k2, s)) > 0.45) break;   // past ~25° of turn it's out of view: don't guess
+      if (Math.abs(arcHead(k, k2, s)) > 1.25) break;   // up to ~70° of turn: past that it leaves the picture
       const [X, Z] = pos(k, s, k2); if (Z <= Z0 * 0.9) break;
       const [x, y] = proj(X, Z); if (y < y0 + 1) { last = s; break; }   // reached the horizon: as far as we can see
       const hw = f * 0.95 / Z; let n = 0;
@@ -1055,18 +1222,35 @@ function arcPlan(img, boxes) {
     return last;
   };
   let best = null;
+  // common sense: if the way straight on is open, gentle bends only. Only when a curb, median or verge closes it off
+  // close ahead is a real turn considered, and then the one way the road actually goes wins.
+  let fillN = 0, fillT = 0;   // how much of the view just past the near road reads as 'road': nearly all of it = the colours tell nothing apart
+  for (let y = Math.round(hz + 2); y < Math.min(yb, hz + 0.15 * h); y += 2) for (let x = 0; x < w; x += 2) { fillT++; if (M[y * w + x]) fillN++; }
+  const murky = night || fillN > fillT * 0.6 || (lanes?.conf >= 0.4 && lanes.farS >= 0.4);   // or painted road clearly carries on ahead: no reason to swing off it
+  const open = drive(0, true), turnCost = open >= 18 ? 60 : open >= 12 ? 30 : 8;
+  // already turning (the scene is sliding sideways steadily): the path ahead keeps bending the same way
+  const kPred = fusedK() ?? 0;
+  // a car driving ahead on your way (steady, not changing lanes) shows where the road goes: arcs through it are preferred
+  const latAt = (k, k2, Z) => { let s = 0, P = pos(k, 0, k2); while (s < 45 && P[1] < Z) { s += 0.5; P = pos(k, s, k2); } return P[1] >= Z ? P[0] : null; };
+  const ld = leadOK() && lead.Z < 35 ? {X: lead.X, Z: lead.Z} : null;
   for (const k of ARC_KS) for (const dk of [-0.06, -0.03, 0, 0.03, 0.06]) {
-    const k2 = k + dk; if (Math.abs(k2) > 0.1) continue;
-    const L = drive(k, true, k2), J = Math.min(L, 26) - 30 * Math.abs(k - arcK) - 30 * Math.abs(k) - 20 * Math.abs(k2 - arcK2) - 12 * Math.abs(dk) - (L <= ARC_S1 && dk ? 1 : 0);   // far, steady, not swerving for nothing: a car parked at the end of the aisle is stopped for, not dodged
-    if (!best || J > best.J) best = {J, k, k2, L};
+    const k2 = k + dk; if (Math.abs(k2) > 0.132) continue;
+    if (murky && Math.abs(k) > 0.034 && !turning()) continue;   // road surface can't be told from the rest (night, glare): no sharp turn called before it starts
+    const L = drive(k, true, k2), J = Math.min(L, 26) - 30 * Math.abs(k - arcK) - turnCost * Math.abs(k - kPred) - Math.max(0, Math.abs(k - kPred) - 0.03) * turnCost * 2 - 20 * Math.abs(k2 - arcK2) - 12 * Math.abs(dk) - (L <= ARC_S1 && dk ? 1 : 0);   // far, steady, not swerving for nothing: a car parked at the end of the aisle is stopped for, not dodged
+    const J2 = ld ? (() => { const x = latAt(k, k2, ld.Z); return x == null ? -4 : 6 * Math.max(0, 1 - Math.abs(x - ld.X) / 1.5); })() : 0;
+    if (!best || J + J2 > best.J) best = {J: J + J2, k, k2, L};
+  }
+  if (turning()) {   // in a turn (seen from the scene swinging past): the path keeps curving the way the car is going, easing out
+    const kT = fusedK();
+    best = {k: kT, k2: kT * 0.4, L: Math.max(12, drive(kT, true, kT * 0.4))};
   }
   if (!best || best.L < 2) return null;
-  arcK += (best.k - arcK) * 0.5; arcK2 += (best.k2 - arcK2) * 0.5;
-  const k = arcK, k2 = arcK2, L = Math.max(2, drive(k, false, k2));
+  arcK += (best.k - arcK) * (turning() ? 0.7 : 0.5); arcK2 += (best.k2 - arcK2) * 0.5;
+  const k = arcK, k2 = arcK2, L = Math.max(turning() ? 10 : 2, drive(k, false, k2));   // in a turn, the curve ahead is shown even if the road surface is hard to read
   // road edges beside the arc, as sideways distances in metres
   const el = [], er = [];
   for (let s = 0; s < Math.min(L + 15, 45); s += 1) {
-    if (Math.abs(arcHead(k, k2, s)) > 0.6) break;
+    if (Math.abs(arcHead(k, k2, s)) > 1.25) break;
     const [X, Z] = pos(k, s, k2); if (Z <= Z0 * 0.9) break; const [x, y] = proj(X, Z); if (y < y0 + 1) break;
     if (at(x, y) !== 1) continue;
     const m = f / Z, lim = 5 * m;
@@ -1079,7 +1263,7 @@ function arcPlan(img, boxes) {
   const fit = A => { if (A.length < 5) return null; const v = A.map(a => a[1]).sort((a, b) => a - b), med = v[v.length >> 1];
     const B = A.filter(a => Math.abs(a[1] - med) < 0.8); return B.length >= Math.max(5, A.length * 0.5) ? {d: B.reduce((s, a) => s + a[1], 0) / B.length, s0: B[0][0], s1: B[B.length - 1][0]} : null; };
   if (window.dbg) dbg.M = {M, w, h, y0, yb};
-  return {k, k2, L, road: drive(0, true), Z0, hz: hz / h, cx0: cx0 / w, el: fit(el), er: fit(er), w, h};
+  return {k, k2, L, road: open, murky, Z0, hz: hz / h, cx0: cx0 / w, el: fit(el), er: fit(er), w, h};
 }
 // Nothing to go on (no paint, road surface unclear, e.g. a glary night): a short straight path dead ahead.
 function straightPath(p) {
@@ -1112,7 +1296,7 @@ function drawEdges(A, lw) {     // green road edges that run with the arc (and c
   const pos = s => arcPos(A.k, A.k2 ?? A.k, s, Z0);
   ctx.strokeStyle = '#7dffb0'; ctx.lineWidth = lw; ctx.setLineDash([]); ctx.globalAlpha = 0.85 * (A.a ?? 1);
   for (const [e, dir] of [[A.el, -1], [A.er, 1]]) {
-    if (!e || e.d < 1.1) continue; ctx.beginPath(); let n = 0;   // an edge inside the car's own width is noise
+    if (!e || e.d < 1.1 || !A.el || !A.er || A.el.d < 1.1 || A.er.d < 1.1) continue; ctx.beginPath(); let n = 0;   // an edge inside the car's own width is noise; and the road's edges come as a pair or not at all
     for (let s = Math.max(0, e.s0 - 2); s <= e.s1; s += 0.5) {
       const [X, Z] = pos(s), th = arcHead(A.k, A.k2 ?? A.k, s), Xe = X + dir * e.d * Math.cos(th), Ze = Z - dir * e.d * Math.sin(th);
       if (Ze <= 0.5) break; const x = cx0 + f * Xe / Ze, y = hz + f * CAM_H / Ze; if (y > HOOD * H) continue;
@@ -1163,7 +1347,8 @@ function focal() { return Math.max(...srcSize()) * crop.scale / (2 * Math.tan(34
 function drawBoxes() {
   const d = cv.width / innerWidth, f = focal();
   for (const o of dets) {
-    for (let i = 0; i < 4; i++) o.box[i] += (o.target[i] - o.box[i]) * 0.35;
+    const ahead = Math.min(0.25, Math.max(0, nowS() - (o.at || 0)));   // between detections, keep moving the way it was going
+    for (let i = 0; i < 4; i++) o.box[i] += (o.target[i] + (o.vel ? o.vel[i] * ahead : 0) - o.box[i]) * 0.35;
     ctx.globalAlpha = o.miss ? 0.5 : 1;
     const [x, y, w, h] = o.box, col = COL[o.cls];
     ctx.lineWidth = (o === blocker ? 5 : 3) * d; ctx.strokeStyle = col; ctx.setLineDash(o.learned ? [8 * d, 6 * d] : []);
@@ -1184,7 +1369,7 @@ function loop() {
   if (mode === 'image') { if (!image?.naturalWidth) return; ctx.drawImage(image, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, cv.width, cv.height); }
   else ctx.clearRect(0, 0, cv.width, cv.height);
   if (showPath) { laneShow = smoothShow(laneShow, laneMode ? lanes : null); arcShow = smoothArc(arcShow, laneMode ? null : arc); drawLanes(laneShow, 3 * cv.width / innerWidth); drawEdges(arcShow, 3 * cv.width / innerWidth); pathShow = pathShow ? Object.fromEntries(Object.keys(path).map(k => [k, pathShow[k] + (path[k] - pathShow[k]) * 0.25])) : {...path};
-    pathT += (blockT(pathShow) - pathT) * 0.35; drawPath(pathShow, pathT); } else blocker = null;
+    pathT += (blockT(pathShow) - pathT) * 0.35; if (!laneMode && arcShow && (arcShow.a ?? 1) > 0.5) drawRibbon(arcShow, pathShow, pathT); else drawPath(pathShow, pathT); } else blocker = null;
   drawBoxes();
   if (showPath) drawAhead(pathShow || path, pathT);
   if (setting) drawLines();
@@ -1567,6 +1752,7 @@ $('live').onclick = async () => {
   try {
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('none');
     stream = await navigator.mediaDevices.getUserMedia({audio: false, video: {facingMode: {ideal: 'environment'}, width: {ideal: 1280}, height: {ideal: 720}}});
+    startSpeed();
   } catch (e) {
     fail('The camera was blocked. Allow camera access for this site (Settings > Apps > Safari > Camera), or tap "Record a clip" instead.');
     $('recL').classList.add('primary'); return;
@@ -1614,13 +1800,14 @@ $('homeStatus').onclick = () => { if (!loading && !det) models().catch(() => {})
 if (location.hash === '#dbg') window.dbg = {   // test hook: run one picture through detection + lanes, keeping lane memory
   async step(img, render) {
     if (src.width !== 320) resize();
+    clockS = (clockS ?? 0) + (this.dt || 1 / 3);
     image = img; mode = 'image'; if (!path) { fitDef(); path = baseShape(); }
     grab(); await detect();
     if (!render) return {lanes: lanes && JSON.parse(JSON.stringify(lanes)), boxes: dets.map(o => o.target.map(v => v * src.width / cv.width)), hy: HY, hood: HOOD, w: src.width, h: src.height};
     for (const o of dets) o.box = o.target.slice();
     pathShow = path; pathT = blockT(path); laneShow = laneMode ? lanes : null; arcShow = laneMode ? null : arc;
     ctx.drawImage(img, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, cv.width, cv.height);
-    const d = cv.width / innerWidth; drawLanes(laneShow, 3 * d); drawEdges(arcShow, 3 * d); drawPath(path, pathT); drawBoxes(); drawAhead(path, pathT);
+    const d = cv.width / innerWidth; drawLanes(laneShow, 3 * d); drawEdges(arcShow, 3 * d); if (!laneMode && arcShow) drawRibbon(arcShow, path, pathT); else drawPath(path, pathT); drawBoxes(); drawAhead(path, pathT);
     return cv.toDataURL('image/jpeg', 0.7);
   },
   async raw(img) {
@@ -1632,7 +1819,7 @@ if (location.hash === '#dbg') window.dbg = {   // test hook: run one picture thr
   mask() { const {M, w, h} = this.M, c = document.createElement('canvas'); c.width = w; c.height = h; const x = c.getContext('2d'), im = x.createImageData(w, h);
     for (let i = 0; i < w * h; i++) { const v = M[i]; im.data[i * 4] = v === 2 ? 255 : 0; im.data[i * 4 + 1] = v === 1 ? 200 : 0; im.data[i * 4 + 2] = 0; im.data[i * 4 + 3] = 255; }
     x.putImageData(im, 0, 0); return c.toDataURL(); },
-  state() { return JSON.stringify({l: lanes && {conf: lanes.conf, sl: lanes.sl, sr: lanes.sr, xl: lanes.xl, xr: lanes.xr, vx: lanes.vx, vy: lanes.vy, w: lanes.w, h: lanes.h}, path, hood: HOOD, night, nightLvl, carHZ, HZ, arc: arc && {k: arc.k, L: arc.L, road: arc.road, el: arc.el, er: arc.er}, laneMode}); },
+  state() { return JSON.stringify({l: lanes && {tw: lanes.tw, c: lanes.c, conf: lanes.conf, sl: lanes.sl, sr: lanes.sr, xl: lanes.xl, xr: lanes.xr, vx: lanes.vx, vy: lanes.vy, w: lanes.w, h: lanes.h}, path, hood: HOOD, night, nightLvl, carHZ, HZ, arc: arc && {k: arc.k, L: arc.L, road: arc.road, murky: arc.murky, el: arc.el, er: arc.er}, laneMode, egoDx, egoRate, egoTurn, miss: lanes?.miss, farS: lanes?.farS, lead: lead && {Z: lead.Z, X: lead.X, off: lead.off, vOff: lead.vOff, n: lead.n, ok: leadOK()}}); },
   reset() { lanes = null; },
 };
 try { navigator.serviceWorker?.register('sw.js'); } catch (e) {}
