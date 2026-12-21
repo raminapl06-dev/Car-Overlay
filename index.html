@@ -204,7 +204,7 @@ function cos(a, b) { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * b
 function stats() {
   const u = mem.ex.filter(e => e.u && e.o !== 0).length, a = mem.ex.filter(e => !e.u).length;
   $('stats').textContent = mem.ex.length || mem.paths.length || mem.rules.gaps.length
-    ? `Learned so far: ${u} box${u === 1 ? '' : 'es'} from you, ${a} learned on its own, ${mem.paths.filter(p => !p.a).length} paths from you, ${mem.paths.filter(p => p.a).length} lane paths learned on its own. ${ruleText()}`
+    ? `Learned so far: ${u} box${u === 1 ? '' : 'es'} from you, ${a} learned on its own, ${mem.paths.filter(p => !p.a).length} paths from you, ${mem.paths.filter(p => p.a).length} lane paths learned on its own. ${ruleText()}${drvText()}`
     : 'Nothing learned yet.';
 }
 // A small classifier (softmax regression on the 256-number fingerprints) retrained in the background after
@@ -573,7 +573,7 @@ async function detect() {
       if (now - lastFar > 1000 && !mem.ex.some(e => cos(e.v, d.vec) > 0.97)) { mem.ex.push({c: t.cls, u: 0, v: d.vec}); lastFar = now; dirty = true; }
     }
     track(out);
-    updateLead(dets, lanes && lanes.conf >= 0.3 ? lanes : null); lanes = followLead(lanes);   // the car ahead: a second opinion on where the lane goes
+    updateLead(dets, lanes && lanes.conf >= 0.3 ? lanes : null); lanes = followLead(lanes); learnDrive(lanes);   // the car ahead: a second opinion on where the lane goes
     // painted lanes win on a real road; anywhere else (parking lots, worn paint, curves with no lines) the arc leads
     // road visibly ends close ahead (curb, median): it's a turn, lane lines don't lead there
     const roadOK = !arc || arc.road >= (night ? 12 : 25) || (lanes?.conf >= 0.9 && arc.road >= 15) || (lanes?.farS >= 0.25 && arc.road >= 8), laneM = lanes ? (lanes.xr - lanes.xl) / Math.max(1, lanes.yb - lanes.vy) * CAM_H : 0;
@@ -722,7 +722,9 @@ function drawRibbon(A, p, tEnd) {
 // that strip with the last frame gives the turn rate. Everything that is held through a gap (lane lines across an
 // intersection, the path in a turn, cars between detections) is carried along with it, so it stays where the road is.
 let egoPrev = null, egoDx = 0, egoRate = 0, egoT = 0, egoTurn = 0, egoDt = 0.1;   // egoDx: small-frame px the scene slid right (= turning left); egoRate: rad/s, + = left
-let clockS = null, egoRaw = [];                                                    // test hook: fixed clock for clips
+let clockS = null, egoRaw = [], egoSlope = 0, egoEnding = false;
+// turning rate expected t seconds from now: carries on, but a turn that's slowing keeps slowing (and stops at straight)
+function egoSoon(t) { const r = egoRate + egoSlope * t; return Math.sign(r) === Math.sign(egoRate) ? r : 0; }                                                    // test hook: fixed clock for clips
 const nowS = () => clockS ?? performance.now() / 1000;
 // Your speed (from the phone's location, if you allow it) turns the turning rate into how tight the turn is.
 let gpsV = null, gpsAt = 0, gpsWatch = null;
@@ -730,7 +732,22 @@ function startSpeed() {
   if (gpsWatch != null || !navigator.geolocation) return;
   try { gpsWatch = navigator.geolocation.watchPosition(p => { if (p.coords.speed != null && p.coords.speed >= 0) { gpsV = p.coords.speed; gpsAt = nowS(); } }, () => {}, {enableHighAccuracy: true, maximumAge: 1000}); } catch (e) {}
 }
-const speedNow = () => gpsV != null && nowS() - gpsAt < 5 ? Math.max(2, gpsV) : 5;   // no location: a junction-turn speed
+// Learning from how you drive. Saved on the phone and refined on every drive:
+//  - how fast you take turns (so turn curves are the right tightness even without location)
+//  - how well the turn-following prediction lines up with the paint when it reappears (it corrects its own gain)
+const DRVKEY = 'caroverlay.drive';
+let drv = {lanePos: 0, n: 0, turnV: 5, nv: 0, egoGain: 1, ng: 0}, lastDrvSave = 0;
+try { Object.assign(drv, JSON.parse(localStorage.getItem(DRVKEY) || '{}')); } catch (e) {}
+function drvText() { try { return drv.nv > 5 || drv.ng > 3 ? ` From your driving: ${[drv.nv > 5 && 'turn speed', drv.ng > 3 && 'turn prediction'].filter(Boolean).join(', ')}.` : ''; } catch (e) { return ''; } }
+function saveDrv() { const t = Date.now(); if (t - lastDrvSave > 8000) { lastDrvSave = t; try { localStorage.setItem(DRVKEY, JSON.stringify(drv)); } catch (e) {} } }
+function learnDrive(La) {
+  if (La && !La.miss && La.conf >= 0.95 && La.sl > 0.3 && La.sr > 0.3 && Math.abs(egoRate) < 0.04 && !La.split) {   // clear, straight, both lines
+    const [c, hw] = laneAtY(La.yb, La), off = (La.w * laneVx - c) / (2 * hw);
+    if (Math.abs(off) < 0.3) { drv.lanePos += (off - drv.lanePos) * Math.max(0.003, 1 / (drv.n + 10)); drv.n = Math.min(5000, drv.n + 1); saveDrv(); }
+  }
+  if (turning() && Math.abs(egoRate) > 0.15 && gpsV != null && nowS() - gpsAt < 3 && gpsV > 1) { drv.turnV += (Math.max(2, Math.min(15, gpsV)) - drv.turnV) * 0.05; drv.nv++; saveDrv(); }
+}
+const speedNow = () => gpsV != null && nowS() - gpsAt < 5 ? Math.max(2, gpsV) : drv.turnV;   // no location: the speed you usually take turns at (learned)
 const turning = () => Math.abs(egoTurn) >= 2 && Math.abs(egoRate) > 0.12;          // the car is turning steadily right now
 function egoMotion(img) {
   const w = img.width, h = img.height, d = img.data, hz = HZ ?? carHZ ?? HY, t = nowS();
@@ -749,7 +766,9 @@ function egoMotion(img) {
   egoRaw.push(bi - R + sub); if (egoRaw.length > 3) egoRaw.shift();
   egoDx = egoRaw.length < 3 ? 0 : egoRaw.slice().sort((a, b) => a - b)[1];   // a one-frame jolt (bump, flare) is not a turn
   const f = focal() * w / cv.width, r = Math.atan(egoDx / f) / dt;
-  egoRate += (r - egoRate) * 0.6;
+  const before = egoRate; egoRate += (r - egoRate) * 0.6;
+  egoSlope += ((egoRate - before) / dt - egoSlope) * 0.5;
+  egoEnding = Math.abs(before) > 0.12 && Math.abs(egoRate) < Math.abs(before) * 0.8;   // the turn is unwinding
   { const g = Math.sign(egoRate); egoTurn = Math.abs(egoRate) > 0.1 ? (Math.sign(egoTurn) === g ? Math.max(-9, Math.min(9, egoTurn + g)) : g) : 0; }   // frames in a row turning the same way
 }
 let lanes = null, HZ = null;              // HZ: horizon height found from the lane lines (share of screen), or null
@@ -968,7 +987,7 @@ function followLead(La) {
 }
 function findLanes(img, boxes, prev) {
   carHorizon(boxes);
-  if (prev && prev.w === img.width) prev = shiftLanes(prev, egoDx);   // predict first: where last frame's lines are now
+  if (prev && prev.w === img.width) prev = {...shiftLanes(prev, egoDx * drv.egoGain), shiftH: (prev.shiftH || 0) + egoDx * drv.egoGain};   // predict first: where last frame's lines are now
   const CS = prev ? [-0.04, 0, 0.04] : [-0.06, 0, 0.06];
   const w = img.width, h = img.height, yb = Math.min(h - 1, Math.round(HOOD * h) - 2);
   let pv = prev && prev.w === w && prev.yb === yb ? prev : null;
@@ -1031,6 +1050,10 @@ function findLanes(img, boxes, prev) {
     return null;   // turned off onto another road (or lost it for too long): that lane is gone
   }
   let out = {w, h, yb, vx: r.vx, vy: r.vy, xl: r.xl, xr: r.xr, c: r.c, tw: r.tw, sl: r.sl, sr: r.sr, conf, miss: 0};
+  if (prev && prev.miss && Math.abs(prev.shiftH || 0) > 3 && conf >= 0.6) {   // paint back after a predicted gap: did the turn-following over- or under-shoot? learn from it
+    const resid = (out.xl + out.xr - prev.xl - prev.xr) / 2;
+    if (Math.abs(resid) < 0.1 * w) { drv.egoGain = Math.max(0.6, Math.min(1.4, drv.egoGain + 0.04 * Math.max(-1, Math.min(1, resid / prev.shiftH)))); drv.ng++; saveDrv(); }
+  }
   // too wide for one lane (two lanes taken as one, glare hiding the dashes between): if there's a divider inside, your
   // lane is the half you're in
   if (r.E && (out.xr - out.xl) / Math.max(1, yb - out.vy) * CAM_H > 4.6) {
@@ -1069,7 +1092,7 @@ function laneAtY(y, La) {           // lane centre and half width at height y (s
   const xl = laneX(La, La.xl, y), xr = laneX(La, La.xr, y);
   return [(xl + xr) / 2, Math.max(1, (xr - xl) / 2)];
 }
-function laneRule() { const R = mem.rules.lane2 || []; return {off: recent(R, x => x.off) ?? 0, wr: recent(R, x => x.wr) ?? 0.92}; }
+function laneRule() { const R = mem.rules.lane2 || []; return {off: recent(R, x => x.off) ?? 0, wr: recent(R, x => x.wr) ?? 0.92}; }   // centred between the lines unless you taught otherwise (where the phone sits on the glass isn't where the car is)
 // The learned path, pulled into the lane: centre, bends and width follow the paint; how far it goes stays yours.
 function lanePath(p, La = lanes) {
   if (!La || !La.conf) return p;
@@ -1184,7 +1207,7 @@ function arcPos(k1, k2, s, Z0) {
   const [X1, Z1] = seg(k1, 0, 0, 0, Z0, ARC_S1);
   return seg(k2, ARC_S1, k1 * ARC_S1, X1, Z1, s - ARC_S1);
 }
-const ARC_KS = Array.from({length: 25}, (_, i) => (i - 12) * 0.011);   // curvature, 1/m (tightest ≈ 7.5 m radius: a full turn at a junction)
+const ARC_KS = Array.from({length: 33}, (_, i) => (i - 16) * 0.0095);   // curvature, 1/m, in fine steps (tightest ≈ 6.6 m radius: a tight junction or parking-lot turn)
 function arcPlan(img, boxes) {
   const w = img.width, h = img.height, d = img.data, kb = w / cv.width;
   const yb = Math.min(h - 2, Math.round(HOOD * h) - 2), hz = horizon() * h, f = focal() * kb, cx0 = w * laneVx;
@@ -1219,7 +1242,7 @@ function arcPlan(img, boxes) {
   const drive = (k, carsOk, k2 = k) => {          // how far (m) a car-wide box gets along this arc
     let s = 0, bad = 0, last = 0, badY = 1e9;
     for (; s < 45; s += 0.5) {
-      if (Math.abs(arcHead(k, k2, s)) > 1.25) break;   // up to ~70° of turn: past that it leaves the picture
+      if (Math.abs(arcHead(k, k2, s)) > 1.45) break;   // up to ~80° of turn: past that it leaves the picture
       const [X, Z] = pos(k, s, k2); if (Z <= Z0 * 0.9) break;
       const [x, y] = proj(X, Z); if (y < y0 + 1) { last = s; break; }   // reached the horizon: as far as we can see
       const hw = f * 0.95 / Z; let n = 0;
@@ -1240,24 +1263,26 @@ function arcPlan(img, boxes) {
   // a car driving ahead on your way (steady, not changing lanes) shows where the road goes: arcs through it are preferred
   const latAt = (k, k2, Z) => { let s = 0, P = pos(k, 0, k2); while (s < 45 && P[1] < Z) { s += 0.5; P = pos(k, s, k2); } return P[1] >= Z ? P[0] : null; };
   const ld = leadOK() && lead.Z < 35 ? {X: lead.X, Z: lead.Z} : null;
-  for (const k of ARC_KS) for (const dk of [-0.06, -0.03, 0, 0.03, 0.06]) {
-    const k2 = k + dk; if (Math.abs(k2) > 0.132) continue;
+  for (const k of ARC_KS) for (const dk of [-0.09, -0.06, -0.03, 0, 0.03, 0.06, 0.09]) {
+    const k2 = k + dk; if (Math.abs(k2) > 0.155) continue;
     if (murky && Math.abs(k) > 0.034 && !turning()) continue;   // road surface can't be told from the rest (night, glare): no sharp turn called before it starts
     const L = drive(k, true, k2), J = Math.min(L, 26) - 30 * Math.abs(k - arcK) - turnCost * Math.abs(k - kPred) - Math.max(0, Math.abs(k - kPred) - 0.03) * turnCost * 2 - 20 * Math.abs(k2 - arcK2) - 12 * Math.abs(dk) - (L <= ARC_S1 && dk ? 1 : 0);   // far, steady, not swerving for nothing: a car parked at the end of the aisle is stopped for, not dodged
     const J2 = ld ? (() => { const x = latAt(k, k2, ld.Z); return x == null ? -4 : 6 * Math.max(0, 1 - Math.abs(x - ld.X) / 1.5); })() : 0;
     if (!best || J + J2 > best.J) best = {J: J + J2, k, k2, L};
   }
-  if (turning()) {   // in a turn (seen from the scene swinging past): the path keeps curving the way the car is going, easing out
-    const kT = fusedK();
-    best = {k: kT, k2: kT * 0.4, L: Math.max(12, drive(kT, true, kT * 0.4))};
+  if (turning()) {   // in a turn (seen from the scene swinging past): the path keeps curving the way the car is going
+    // and eases out the way the turn is going: if the turning is slowing, the far part of the path straightens
+    const kT = fusedK(), kSoon = -egoSoon(ARC_S1 / speedNow()) / speedNow(), k2 = Math.abs(kSoon) < Math.abs(kT) ? kSoon : kT * 0.8;
+    best = {k: kT, k2, L: Math.max(12, drive(kT, true, k2))};
   }
   if (!best || best.L < 2) return null;
-  arcK += (best.k - arcK) * (turning() ? 0.7 : 0.5); arcK2 += (best.k2 - arcK2) * 0.5;
+  const fast = turning() || egoEnding;   // a turn starting or ending: follow it closely, don't lag behind
+  arcK += (best.k - arcK) * (fast ? 0.8 : 0.5); arcK2 += (best.k2 - arcK2) * (fast ? 0.8 : 0.5);
   const k = arcK, k2 = arcK2, L = Math.max(turning() ? 10 : 2, drive(k, false, k2));   // in a turn, the curve ahead is shown even if the road surface is hard to read
   // road edges beside the arc, as sideways distances in metres
   const el = [], er = [];
   for (let s = 0; s < Math.min(L + 15, 45); s += 1) {
-    if (Math.abs(arcHead(k, k2, s)) > 1.25) break;
+    if (Math.abs(arcHead(k, k2, s)) > 1.45) break;
     const [X, Z] = pos(k, s, k2); if (Z <= Z0 * 0.9) break; const [x, y] = proj(X, Z); if (y < y0 + 1) break;
     if (at(x, y) !== 1) continue;
     const m = f / Z, lim = 5 * m;
@@ -1366,6 +1391,8 @@ function drawBoxes() {
   ctx.globalAlpha = 1;
 }
 let lastCount = -1, lastNight = false;
+// Between detections (the screen draws ~4x more often): slide the lines with the car's turning so they stay on the paint.
+function liveShift() { const dt = Math.min(0.3, Math.max(0, nowS() - egoT)); return egoRate * dt * focal() * src.width / cv.width * drv.egoGain; }
 function loop() {
   if (!running) return;
   requestAnimationFrame(loop);
@@ -1375,7 +1402,7 @@ function loop() {
   if (!busy && !(mode === 'image' && image.done) && grab()) { detect(); if (mode === 'image') image.done = true; }
   if (mode === 'image') { if (!image?.naturalWidth) return; ctx.drawImage(image, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, cv.width, cv.height); }
   else ctx.clearRect(0, 0, cv.width, cv.height);
-  if (showPath) { laneShow = smoothShow(laneShow, laneMode ? lanes : null); arcShow = smoothArc(arcShow, laneMode ? null : arc); drawLanes(laneShow, 3 * cv.width / innerWidth); drawEdges(arcShow, 3 * cv.width / innerWidth); pathShow = pathShow ? Object.fromEntries(Object.keys(path).map(k => [k, pathShow[k] + (path[k] - pathShow[k]) * 0.25])) : {...path};
+  if (showPath) { laneShow = smoothShow(laneShow, laneMode && lanes ? shiftLanes(lanes, liveShift()) : null); arcShow = smoothArc(arcShow, laneMode ? null : arc); drawLanes(laneShow, 3 * cv.width / innerWidth); drawEdges(arcShow, 3 * cv.width / innerWidth); pathShow = pathShow ? Object.fromEntries(Object.keys(path).map(k => [k, pathShow[k] + (path[k] - pathShow[k]) * 0.25])) : {...path};
     pathT += (blockT(pathShow) - pathT) * 0.35; if (!laneMode && arcShow && (arcShow.a ?? 1) > 0.5) drawRibbon(arcShow, pathShow, pathT); else drawPath(pathShow, pathT); } else blocker = null;
   drawBoxes();
   if (showPath) drawAhead(pathShow || path, pathT);
@@ -1826,7 +1853,7 @@ if (location.hash === '#dbg') window.dbg = {   // test hook: run one picture thr
   mask() { const {M, w, h} = this.M, c = document.createElement('canvas'); c.width = w; c.height = h; const x = c.getContext('2d'), im = x.createImageData(w, h);
     for (let i = 0; i < w * h; i++) { const v = M[i]; im.data[i * 4] = v === 2 ? 255 : 0; im.data[i * 4 + 1] = v === 1 ? 200 : 0; im.data[i * 4 + 2] = 0; im.data[i * 4 + 3] = 255; }
     x.putImageData(im, 0, 0); return c.toDataURL(); },
-  state() { return JSON.stringify({l: lanes && {tw: lanes.tw, c: lanes.c, conf: lanes.conf, sl: lanes.sl, sr: lanes.sr, xl: lanes.xl, xr: lanes.xr, vx: lanes.vx, vy: lanes.vy, w: lanes.w, h: lanes.h}, path, hood: HOOD, night, nightLvl, carHZ, HZ, arc: arc && {k: arc.k, L: arc.L, road: arc.road, murky: arc.murky, el: arc.el, er: arc.er}, laneMode, egoDx, egoRate, egoTurn, miss: lanes?.miss, farS: lanes?.farS, lead: lead && {Z: lead.Z, X: lead.X, off: lead.off, vOff: lead.vOff, n: lead.n, ok: leadOK()}}); },
+  state() { return JSON.stringify({l: lanes && {tw: lanes.tw, c: lanes.c, conf: lanes.conf, sl: lanes.sl, sr: lanes.sr, xl: lanes.xl, xr: lanes.xr, vx: lanes.vx, vy: lanes.vy, w: lanes.w, h: lanes.h}, path, hood: HOOD, night, nightLvl, carHZ, HZ, arc: arc && {k: arc.k, L: arc.L, road: arc.road, murky: arc.murky, el: arc.el, er: arc.er}, laneMode, egoDx, egoRate, egoTurn, miss: lanes?.miss, farS: lanes?.farS, drv, lead: lead && {Z: lead.Z, X: lead.X, off: lead.off, vOff: lead.vOff, n: lead.n, ok: leadOK()}}); },
   reset() { lanes = null; },
 };
 try { navigator.serviceWorker?.register('sw.js'); } catch (e) {}
