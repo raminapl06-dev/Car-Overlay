@@ -15,8 +15,9 @@ html,body{margin:0;height:100%;background:#000;color:#fff;font:16px/1.4 -apple-s
 #stage{position:fixed;inset:0}
 #vid,#cv{position:absolute;inset:0;width:100%;height:100%}
 #vid{object-fit:cover}
-#hud{position:fixed;left:max(10px,env(safe-area-inset-left));top:max(10px,env(safe-area-inset-top));display:flex;gap:6px;flex-wrap:wrap;pointer-events:none}
+#hud{position:fixed;left:calc(max(10px,env(safe-area-inset-left)) + 46px);top:max(10px,env(safe-area-inset-top));display:flex;gap:6px;flex-wrap:wrap;pointer-events:none}
 .pill{background:rgba(0,0,0,.55);border-radius:999px;padding:4px 11px;font-weight:700;font-size:14px;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
+#snd{position:fixed;left:max(10px,env(safe-area-inset-left));top:max(8px,env(safe-area-inset-top));width:38px;height:30px;padding:0;border-radius:999px;background:rgba(0,0,0,.55);font-size:17px;line-height:30px;display:none;z-index:5}
 #warn{position:fixed;left:50%;top:22%;transform:translateX(-50%);background:#d11;padding:10px 20px;border-radius:14px;font-weight:800;font-size:22px;display:none}
 #start{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:#000;padding:24px;text-align:center}
 #start h1{margin:0;font-size:24px}
@@ -33,6 +34,7 @@ button,.btn{font:inherit;font-weight:700;border:0;border-radius:14px;padding:13p
 </head>
 <body>
 <div id="stage"><video id="vid" playsinline muted></video><canvas id="cv"></canvas></div>
+<button id="snd" aria-label="Sound alerts on or off">🔊</button>
 <div id="hud"></div>
 <div id="warn">Car ahead braking</div>
 <button id="recal">Recalibrate</button>
@@ -182,7 +184,7 @@ async function runModel(dup, warm) {
 // ---------- parse ----------
 function parse(o) {
   const plan = [];
-  for (let i = 0; i < 33; i++) { const b = O.plan + i * 15; plan.push([o[b], o[b+1], o[b+2], o[b+3]]); }
+  for (let i = 0; i < 33; i++) { const b = O.plan + i * 15; plan.push([o[b], o[b+1], o[b+2], o[b+3], o[b+6]]); }
   const lane = l => IDX.map((x, i) => [x, o[O.lanes + (l * 33 + i) * 2], o[O.lanes + (l * 33 + i) * 2 + 1]]);
   const edge = e => IDX.map((x, i) => [x, o[O.edges + (e * 33 + i) * 2], o[O.edges + (e * 33 + i) * 2 + 1]]);
   const edgeStd = e => Math.exp(o[O.edges + 132 + (e * 33) * 2]);
@@ -250,18 +252,69 @@ function draw() {
   const pp = [];
   for (let i = 0; i < 33; i++) {
     const p = res.plan[i]; if (p[0] < 1) continue;
-    if (p[0] > end) { const q = res.plan[i - 1] || p; const t = (end - q[0]) / Math.max(1e-3, p[0] - q[0]); pp.push([end, q[1] + (p[1] - q[1]) * t, q[2] + (p[2] - q[2]) * t]); break; }
+    if (p[0] > end) { const q = res.plan[i - 1] || p; const t = (end - q[0]) / Math.max(1e-3, p[0] - q[0]); pp.push([end, q[1] + (p[1] - q[1]) * t, q[2] + (p[2] - q[2]) * t, p[3], p[4]]); break; }
     pp.push(p);
   }
-  if (pp.length > 1) {
-    const L = pp.map(p => [p[0], p[1] - HALF_W, p[2]]), Rr = pp.map(p => [p[0], p[1] + HALF_W, p[2]]);
-    // light fill between the two edges
-    const a = L.map(p => toScreen([p[0], p[1], p[2] + CAM_H], mv)).filter(Boolean), b = Rr.map(p => toScreen([p[0], p[1], p[2] + CAM_H], mv)).filter(Boolean).reverse();
-    if (a.length > 1 && b.length > 1) { ctx.beginPath(); ctx.moveTo(a[0][0], a[0][1]); for (const q of a.concat(b)) ctx.lineTo(q[0], q[1]); ctx.closePath(); ctx.fillStyle = 'rgba(47,123,255,0.22)'; ctx.fill(); }
-    poly(L, mv, '#2f7bff', 4 * d, 1, CAM_H); poly(Rr, mv, '#2f7bff', 4 * d, 1, CAM_H);
+  // nearly stopped: the plan is only a few metres of noise, so don't draw it
+  if (pp.length > 1 && pp[pp.length - 1][0] > 6) {
+    // colour by openpilot's planned acceleration: blue steady, orange slowing, red braking
+    const col = a => { const k1 = Math.max(0, Math.min(1, (-a - 0.3) / 0.9)), k2 = Math.max(0, Math.min(1, (-a - 1.5) / 1.2));
+      const c = [47 + (255 - 47) * k1, 123 + (149 - 123) * k1, 255 + (10 - 255) * k1].map((v, i) => v + ([255, 59, 48][i] - v) * k2);
+      return c.map(Math.round); };
+    const sm = pp.map((p, i) => { let s = 0, n = 0; for (let j = Math.max(0, i - 1); j <= Math.min(pp.length - 1, i + 1); j++) { s += pp[j][4] || 0; n++; } return s / n; });
+    const A = pp.map(p => toScreen([p[0], p[1] - HALF_W, p[2] + CAM_H], mv)), B = pp.map(p => toScreen([p[0], p[1] + HALF_W, p[2] + CAM_H], mv));
+    ctx.lineCap = 'round';
+    for (let i = 0; i + 1 < pp.length; i++) {
+      if (!A[i] || !A[i+1] || !B[i] || !B[i+1]) continue;
+      const c = col((sm[i] + sm[i+1]) / 2), rgb = `rgb(${c})`;
+      ctx.beginPath(); ctx.moveTo(A[i][0], A[i][1]); ctx.lineTo(A[i+1][0], A[i+1][1]); ctx.lineTo(B[i+1][0], B[i+1][1]); ctx.lineTo(B[i][0], B[i][1]); ctx.closePath();
+      ctx.fillStyle = `rgba(${c},0.22)`; ctx.fill();
+      ctx.strokeStyle = rgb; ctx.lineWidth = 4 * d;
+      ctx.beginPath(); ctx.moveTo(A[i][0], A[i][1]); ctx.lineTo(A[i+1][0], A[i+1][1]); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(B[i][0], B[i][1]); ctx.lineTo(B[i+1][0], B[i+1][1]); ctx.stroke();
+    }
   }
 }
 function frame() { draw(); requestAnimationFrame(frame); }
+
+// ---------- sound alerts ----------
+let sound = localStorage.getItem('op.sound') !== 'off', actx = null, driftN = 0;
+const lastAlert = {brake: 0, close: 0, drift: 0}; let alertText = '', alertKind = '', alertUntil = 0;
+const SNDS = {brake: [[1400,.12,.05],[1400,.12,.05],[1400,.12,.05],[1400,.25,0]], close: [[880,.15,.08],[880,.15,0]], drift: [[520,.18,.06],[440,.22,0]]};
+function unlockAudio() {
+  try {
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    if (actx.state === 'suspended') actx.resume();
+    const o = actx.createOscillator(), g = actx.createGain(); g.gain.value = 0; o.connect(g); g.connect(actx.destination); o.start(); o.stop(actx.currentTime + 0.02);
+  } catch (e) {}
+}
+function beep(pattern) {
+  if (!sound || !actx) return;
+  let t = actx.currentTime + 0.01;
+  for (const [f, d, gap] of pattern) {
+    const o = actx.createOscillator(), g = actx.createGain(); o.type = 'sine'; o.frequency.value = f;
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(0.6, t + 0.01); g.gain.setValueAtTime(0.6, t + d - 0.02); g.gain.linearRampToValueAtTime(0, t + d);
+    o.connect(g); g.connect(actx.destination); o.start(t); o.stop(t + d + 0.02); t += d + gap;
+  }
+}
+function showSnd() { $('snd').textContent = sound ? '🔊' : '🔇'; }
+$('snd').onclick = () => { sound = !sound; localStorage.setItem('op.sound', sound ? 'on' : 'off'); unlockAudio(); showSnd(); if (sound) beep([[880, .08, 0]]); };
+showSnd();
+function alerts(P) {
+  const now = performance.now(), v = P.pose.t[0];
+  const fire = (k, txt, cool) => { if (now - lastAlert[k] < cool) return; lastAlert[k] = now; alertText = txt; alertKind = k; alertUntil = now + 2500; beep(SNDS[k]); };
+  const lead = P.leadP > 0.5 && P.lead.x > 0;
+  // car ahead braking hard: openpilot's own forward-collision signal, or the lead decelerating faster than 3 m/s²
+  if (v > 3 && (P.fcw || (lead && P.lead.a < -3 && P.lead.x < 60))) fire('brake', 'Car ahead braking hard', 3000);
+  // following too close: under 0.8 s behind a car that isn't pulling away
+  else if (lead && v > 5 && P.lead.x / v < 0.8 && P.lead.v <= v + 1) fire('close', 'Too close', 6000);
+  // drifting over a line (above ~25 mph): a wheel within 15 cm of crossing your lane line, two runs in a row
+  if (v > 11) {
+    const [l, r] = P.lanes, yl = l.pts[0][1], yr = r.pts[0][1];
+    const sideL = l.p > 0.6 && yl > -HALF_W + 0.15 && yl < 0.5, sideR = r.p > 0.6 && yr < HALF_W - 0.15 && yr > -0.5;
+    if (sideL || sideR) { if (++driftN >= 2) fire('drift', sideL ? 'Drifting over the left line' : 'Drifting over the right line', 5000); } else driftN = 0;
+  } else driftN = 0;
+}
 
 // ---------- main loop ----------
 let running = false, lastRun = 0, hz = 0, msAvg = 0;
@@ -276,7 +329,9 @@ function hud() {
   }
   p.push(`${hz.toFixed(1)} runs/s · ${msAvg.toFixed(0)} ms · ${backend}`);
   $('hud').innerHTML = p.map(t => `<span class="pill">${t}</span>`).join('');
-  $('warn').style.display = res && res.fcw && res.pose.t[0] > 3 ? 'block' : 'none';
+  const w = $('warn'), on = performance.now() < alertUntil;
+  w.style.display = on ? 'block' : 'none';
+  if (on) { w.textContent = alertText; w.style.background = alertKind === 'drift' ? '#f08a00' : '#d11'; }
 }
 async function loop() {
   if (!running) return;
@@ -294,18 +349,19 @@ async function loop() {
     const ms = performance.now() - t0; msAvg = msAvg ? msAvg * 0.9 + ms * 0.1 : ms;
     hz = hz ? hz * 0.9 + 0.1 * (1 / Math.max(dt, 0.001)) : 1 / Math.max(dt, 0.05);
     res = parse(out); resT = performance.now();
-    calibrate(res); hud();
+    calibrate(res); alerts(res); hud();
   }
   // openpilot is built for 20 runs a second: never run faster than that
   const wait = Math.max(0, 50 - (performance.now() - lastRun));
   setTimeout(loop, wait);
 }
-function startLoop() { $('start').style.display = 'none'; $('recal').style.display = 'block'; running = true; lastRun = 0; loop(); requestAnimationFrame(frame); }
+function startLoop() { unlockAudio(); $('snd').style.display = 'block'; $('start').style.display = 'none'; $('recal').style.display = 'block'; running = true; lastRun = 0; loop(); requestAnimationFrame(frame); }
 let wake = null;
 async function keepAwake() { try { wake = await navigator.wakeLock?.request('screen'); } catch (e) {} }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && running) keepAwake(); });
 
 $('go').onclick = async () => {
+  unlockAudio();
   try {
     const stream = await navigator.mediaDevices.getUserMedia({audio: false, video: {facingMode: {ideal: 'environment'}, width: {ideal: 1280}, height: {ideal: 720}, frameRate: {ideal: 30}}});
     vid.srcObject = stream; await vid.play().catch(() => {});
@@ -313,7 +369,7 @@ $('go').onclick = async () => {
   src = vid; keepAwake(); startLoop();
 };
 $('file').onchange = async e => {
-  const f = e.target.files[0]; if (!f) return;
+  const f = e.target.files[0]; if (!f) return; unlockAudio();
   vid.srcObject = null; vid.src = URL.createObjectURL(f); vid.loop = true; await vid.play().catch(() => {});
   src = vid; startLoop();
 };
@@ -335,7 +391,7 @@ if (DBG) window.dbg = {
   async step(url, dup) {
     $('start').style.display = 'none';
     const im = await this.load(url); src = im; SW = im.naturalWidth; SH = im.naturalHeight; G = geom(SW, SH);
-    warp(im, SW, SH, G); const out = await runModel(dup || 1); res = parse(out); calibrate(res); draw();
+    warp(im, SW, SH, G); const out = await runModel(dup || 1); res = parse(out); calibrate(res); alerts(res); hud(); $('snd').style.display = 'block'; draw();
     return {plan: res.plan.map(p => p.slice(0, 3)), leadP: res.leadP, lead: res.lead, pose: res.pose, lanesP: res.lanes.map(l => l.p), cal: {...cal}};
   },
   setCal(c) { Object.assign(cal, c); }, reset() { resetState(); },
