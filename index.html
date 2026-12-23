@@ -145,15 +145,45 @@ function resetState() {
   if (S) Object.values(S).forEach(t => t.dispose());
   S = {img: tf.zeros([2, 6, 128, 256, 5]), des: tf.zeros([132, 8, 1]), feat: tf.zeros([128, 512, 1])};
 }
-async function loadModel() {
-  for (const b of ['webgpu', 'webgl']) {
-    try { if (b === 'webgpu' && !navigator.gpu) continue; if (await tf.setBackend(b)) { await tf.ready(); backend = b; break; } } catch (e) {}
-  }
+// Safari has two GPU engines (WebGPU and WebGL) and which one is faster depends on the iPhone,
+// so on first start the app times both and keeps the winner.
+const BK_KEY = 'op.backend.v38';
+async function useBackend(b) {
+  try { if (b === 'webgpu' && !navigator.gpu) return false; if (!(await tf.setBackend(b))) return false; await tf.ready(); return true; } catch (e) { return false; }
+}
+async function loadOn(b) {
+  if (!(await useBackend(b))) return false;
   model = await tf.loadGraphModel('op/model.json', {onProgress: p => { $('bar').firstChild.style.width = (p * 100).toFixed(0) + '%'; }});
   consts = {des: tf.zeros([8]), tc: tf.tensor2d([[1, 0]]), act: tf.tensor2d([[0.2, 0.3]])};
   resetState();
-  $('msg').textContent = 'Warming up the GPU…';
-  await runModel(1, true);
+  await runModel(1);                       // first run compiles the GPU programs
+  return true;
+}
+function freeAll() {
+  try { model && model.dispose(); } catch (e) {}
+  if (consts) Object.values(consts).forEach(t => t.dispose());
+  if (S) { Object.values(S).forEach(t => t.dispose()); S = null; }
+  model = null; consts = null;
+}
+async function bench() { const t0 = performance.now(); for (let i = 0; i < 3; i++) await runModel(2); return (performance.now() - t0) / 3; }
+async function loadModel() {
+  const cands = ['webgpu', 'webgl'].filter(b => b !== 'webgpu' || navigator.gpu);
+  let pick = location.hash.includes('webgl') ? 'webgl' : location.hash.includes('webgpu') ? 'webgpu' : localStorage.getItem(BK_KEY);
+  if (!pick && cands.length > 1 && !DBG) {
+    const times = {};
+    for (const b of cands) {
+      $('msg').textContent = `Testing your phone's GPU (${b === 'webgpu' ? 'WebGPU' : 'WebGL'})…`;
+      try { if (await loadOn(b)) times[b] = await bench(); } catch (e) {}
+      freeAll();
+    }
+    pick = Object.keys(times).sort((x, y) => times[x] - times[y])[0];
+    if (pick) { localStorage.setItem(BK_KEY, pick); localStorage.setItem('op.bench', JSON.stringify(times)); }
+  }
+  for (const b of [pick, ...cands].filter(Boolean)) {
+    $('msg').textContent = 'Warming up the GPU…';
+    try { if (await loadOn(b)) { backend = b; break; } } catch (e) { freeAll(); }
+  }
+  if (!model) throw new Error('no GPU engine worked');
   resetState();
 }
 // shift a queue (axis) left by k, filling with copies of the last entry (keeps openpilot's 20 Hz timeline when we run slower)
