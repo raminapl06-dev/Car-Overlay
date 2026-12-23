@@ -123,9 +123,10 @@ function warp(src, W, H, G) {
   gl.viewport(0, 0, 256, 512);
   gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
-  gl.uniformMatrix3fv(gl.getUniformLocation(prog, 'M0'), true, G.Mm);
-  gl.uniformMatrix3fv(gl.getUniformLocation(prog, 'M1'), true, G.Mw);
-  gl.uniform2f(gl.getUniformLocation(prog, 'vs'), W, H);
+  if (!warp.u) warp.u = {M0: gl.getUniformLocation(prog, 'M0'), M1: gl.getUniformLocation(prog, 'M1'), vs: gl.getUniformLocation(prog, 'vs')};
+  gl.uniformMatrix3fv(warp.u.M0, true, G.Mm);
+  gl.uniformMatrix3fv(warp.u.M1, true, G.Mw);
+  gl.uniform2f(warp.u.vs, W, H);
   gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   gl.readPixels(0, 0, 256, 512, gl.RGBA, gl.UNSIGNED_BYTE, pix);
   // NHWC [2,128,256,6]: Y00, Y10, Y01, Y11, U, V
@@ -184,7 +185,7 @@ async function runModel(dup, warm) {
 // ---------- parse ----------
 function parse(o) {
   const plan = [];
-  for (let i = 0; i < 33; i++) { const b = O.plan + i * 15; plan.push([o[b], o[b+1], o[b+2], o[b+3], o[b+6]]); }
+  for (let i = 0; i < 33; i++) { const b = O.plan + i * 15; plan.push([o[b], o[b+1], o[b+2], o[b+3], o[b+6], Math.exp(o[b + 495 + 1])]); }
   const lane = l => IDX.map((x, i) => [x, o[O.lanes + (l * 33 + i) * 2], o[O.lanes + (l * 33 + i) * 2 + 1]]);
   const edge = e => IDX.map((x, i) => [x, o[O.edges + (e * 33 + i) * 2], o[O.edges + (e * 33 + i) * 2 + 1]]);
   const edgeStd = e => Math.exp(o[O.edges + 132 + (e * 33) * 2]);
@@ -212,68 +213,124 @@ function calibrate(P) {
 
 // ---------- drawing ----------
 let res = null, resT = 0, src = vid, SW = 1280, SH = 720, G = geom(1280, 720);
+// glide: what's on screen moves smoothly from the last shown result to the newest one
+let shown = null, from = null, glideT = 0, glideMs = 150;
 function fitCanvas() {
-  const d = Math.min(devicePixelRatio || 1, 3);
+  const d = Math.min(devicePixelRatio || 1, 2);
   const w = Math.round(innerWidth * d), h = Math.round(innerHeight * d);
   if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
 }
-function toScreen(P, mv) {
-  // P: device frame (x fwd, y right, z down); mv: ego motion since the model ran
-  let x = P[0] - mv.dx, y = P[1], z = P[2];
-  if (mv.th) { const c = Math.cos(mv.th), s = Math.sin(mv.th); const nx = c * x + s * y, ny = -s * x + c * y; x = nx; y = ny; }
-  const R = G.R, K = G.Kp;
+const lerpA = (a, b, k) => a.map((v, i) => Array.isArray(v) ? lerpA(v, b[i], k) : v + (b[i] - v) * k);
+function mix(a, b, k) {
+  if (!a) return b;
+  return {
+    plan: lerpA(a.plan, b.plan, k),
+    lanes: b.lanes.map((l, i) => ({pts: lerpA(a.lanes[i].pts, l.pts, k), p: a.lanes[i].p + (l.p - a.lanes[i].p) * k})),
+    edges: b.edges.map((e, i) => ({pts: lerpA(a.edges[i].pts, e.pts, k), a: a.edges[i].a + (e.a - a.edges[i].a) * k})),
+    lead: {x: a.lead.x + (b.lead.x - a.lead.x) * k}, leadP: a.leadP + (b.leadP - a.leadP) * k,
+  };
+}
+// steadying: each new run only moves the drawing part of the way (more when openpilot is sure, less when it wobbles),
+// so one noisy run can't make the path jump. Near points react faster than far ones.
+let steady = null;
+function steadyMix(a, b) {
+  if (!a) return b;
+  const out = mix(a, b, 0.4);
+  out.plan = b.plan.map((p, i) => { const k = 0.6 - 0.35 * (i / 32), q = a.plan[i]; return p.map((v, j) => q[j] + (v - q[j]) * k); });
+  out.lead = b.lead; out.leadP = a.leadP + (b.leadP - a.leadP) * 0.5;
+  return out;
+}
+function newResult(r) {
+  const now = performance.now();
+  // after a long gap (app paused) start fresh instead of blending with old roads
+  steady = (now - resT > 1500) ? r : steadyMix(steady, r);
+  r = Object.assign({}, r, {plan: steady.plan, lanes: steady.lanes, edges: steady.edges, leadP: steady.leadP});
+  from = shown;                                    // start from exactly what is on screen now
+  glideMs = Math.max(80, Math.min(300, now - resT || 150));
+  res = r; resT = glideT = now;
+}
+function toScreen(P) {
+  const x = P[0], y = P[1], z = P[2], R = G.R, K = G.Kp;
   const cx = R[0]*y + R[1]*z + R[2]*x, cy = R[3]*y + R[4]*z + R[5]*x, cz = R[6]*y + R[7]*z + R[8]*x;
   if (cz < 0.5) return null;
   const u = (K[0]*cx + K[2]*cz) / cz, v = (K[4]*cy + K[5]*cz) / cz;
   const s = Math.max(cv.width / SW, cv.height / SH);
   return [cv.width / 2 + (u - SW / 2) * s, cv.height / 2 + (v - SH / 2) * s];
 }
-function poly(pts, mv, color, width, alpha, dz) {
+function poly(pts, color, width, alpha, dz) {
   ctx.beginPath(); let on = false;
   for (const p of pts) {
-    const q = toScreen([p[0], p[1], p[2] + dz], mv); if (!q) { on = false; continue; }
+    const q = toScreen([p[0], p[1], p[2] + dz]); if (!q) { on = false; continue; }
     on ? ctx.lineTo(q[0], q[1]) : ctx.moveTo(q[0], q[1]); on = true;
   }
   ctx.globalAlpha = alpha; ctx.strokeStyle = color; ctx.lineWidth = width; ctx.stroke(); ctx.globalAlpha = 1;
 }
+// colour by openpilot's planned acceleration: blue steady -> orange slowing -> red braking, blended smoothly
+const BLUE = [40, 120, 255], ORANGE = [255, 150, 20], RED = [255, 50, 45];
+function accelColor(a) {
+  const k1 = Math.max(0, Math.min(1, (-a - 0.2) / 1.0)), k2 = Math.max(0, Math.min(1, (-a - 1.4) / 1.4));
+  const s1 = k1 * k1 * (3 - 2 * k1), s2 = k2 * k2 * (3 - 2 * k2);
+  return BLUE.map((v, i) => { const o = v + (ORANGE[i] - v) * s1; return Math.round(o + (RED[i] - o) * s2); });
+}
+// how sure openpilot is about each point of its path (lateral spread in metres): sure = solid, unsure = fades out
+const sure = sd => Math.max(0, Math.min(1, (2.8 - sd) / 1.6));
+let lastDrawn = 0;
 function draw() {
-  fitCanvas(); ctx.clearRect(0, 0, cv.width, cv.height);
+  const now = performance.now();
+  fitCanvas();
+  if (!res) { if (DBG) ctx.clearRect(0, 0, cv.width, cv.height); return; }
+  const k = Math.min(1, (now - glideT) / glideMs), e = k * k * (3 - 2 * k);
+  // nothing moved since the last frame: skip the redraw (saves battery)
+  if (k >= 1 && lastDrawn >= glideT + glideMs && !DBG) return;
+  lastDrawn = now;
+  shown = mix(from, res, e);
+  const R = shown;
+  ctx.clearRect(0, 0, cv.width, cv.height);
   if (DBG && src !== vid && src.complete) { const s = Math.max(cv.width / SW, cv.height / SH); ctx.drawImage(src, cv.width/2 - SW*s/2, cv.height/2 - SH*s/2, SW*s, SH*s); }
-  if (!res) return;
-  const d = Math.min(devicePixelRatio || 1, 3), age = Math.min(0.4, (performance.now() - resT) / 1000);
-  const mv = DBG ? {dx: 0, th: 0} : {dx: res.pose.t[0] * age, th: res.pose.r[2] * age};
+  const d = Math.min(devicePixelRatio || 1, 2);
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
   // road edges (red)
-  for (const e of res.edges) if (e.a > 0.05) poly(e.pts.filter(p => p[0] > 3 && p[0] < 120), mv, '#ff3b30', 2.5 * d, 0.35 + 0.65 * e.a, 0);
+  for (const ed of R.edges) if (ed.a > 0.05) poly(ed.pts.filter(p => p[0] > 3 && p[0] < 120), '#ff3b30', 2.5 * d, 0.35 + 0.65 * ed.a, 0);
   // own lane lines (green)
-  for (const l of res.lanes) if (l.p > 0.3) poly(l.pts.filter(p => p[0] > 3 && p[0] < 150), mv, '#2fdc4a', 3 * d, Math.min(1, l.p * 1.2), 0);
-  // planned path (blue), stopping short of the car ahead
+  for (const l of R.lanes) if (l.p > 0.3) poly(l.pts.filter(p => p[0] > 3 && p[0] < 150), '#2fdc4a', 3 * d, Math.min(1, l.p * 1.2), 0);
+  // planned path, stopping short of the car ahead
   let end = Infinity;
-  if (res.leadP > 0.5 && res.lead.x > 0) end = Math.max(2, res.lead.x - 2.5);
+  if (R.leadP > 0.5 && R.lead.x > 0) end = Math.max(2, R.lead.x - 2.5);
   const pp = [];
   for (let i = 0; i < 33; i++) {
-    const p = res.plan[i]; if (p[0] < 1) continue;
-    if (p[0] > end) { const q = res.plan[i - 1] || p; const t = (end - q[0]) / Math.max(1e-3, p[0] - q[0]); pp.push([end, q[1] + (p[1] - q[1]) * t, q[2] + (p[2] - q[2]) * t, p[3], p[4]]); break; }
+    const p = R.plan[i]; if (p[0] < 1) continue;
+    if (p[0] > end) { const q = R.plan[i - 1] || p, t = (end - q[0]) / Math.max(1e-3, p[0] - q[0]); pp.push(q.map((v, j) => v + (p[j] - v) * t)); break; }
     pp.push(p);
   }
   // nearly stopped: the plan is only a few metres of noise, so don't draw it
-  if (pp.length > 1 && pp[pp.length - 1][0] > 6) {
-    // colour by openpilot's planned acceleration: blue steady, orange slowing, red braking
-    const col = a => { const k1 = Math.max(0, Math.min(1, (-a - 0.3) / 0.9)), k2 = Math.max(0, Math.min(1, (-a - 1.5) / 1.2));
-      const c = [47 + (255 - 47) * k1, 123 + (149 - 123) * k1, 255 + (10 - 255) * k1].map((v, i) => v + ([255, 59, 48][i] - v) * k2);
-      return c.map(Math.round); };
-    const sm = pp.map((p, i) => { let s = 0, n = 0; for (let j = Math.max(0, i - 1); j <= Math.min(pp.length - 1, i + 1); j++) { s += pp[j][4] || 0; n++; } return s / n; });
-    const A = pp.map(p => toScreen([p[0], p[1] - HALF_W, p[2] + CAM_H], mv)), B = pp.map(p => toScreen([p[0], p[1] + HALF_W, p[2] + CAM_H], mv));
-    ctx.lineCap = 'round';
-    for (let i = 0; i + 1 < pp.length; i++) {
-      if (!A[i] || !A[i+1] || !B[i] || !B[i+1]) continue;
-      const c = col((sm[i] + sm[i+1]) / 2), rgb = `rgb(${c})`;
-      ctx.beginPath(); ctx.moveTo(A[i][0], A[i][1]); ctx.lineTo(A[i+1][0], A[i+1][1]); ctx.lineTo(B[i+1][0], B[i+1][1]); ctx.lineTo(B[i][0], B[i][1]); ctx.closePath();
-      ctx.fillStyle = `rgba(${c},0.22)`; ctx.fill();
-      ctx.strokeStyle = rgb; ctx.lineWidth = 4 * d;
-      ctx.beginPath(); ctx.moveTo(A[i][0], A[i][1]); ctx.lineTo(A[i+1][0], A[i+1][1]); ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(B[i][0], B[i][1]); ctx.lineTo(B[i+1][0], B[i+1][1]); ctx.stroke();
-    }
+  if (pp.length < 2 || pp[pp.length - 1][0] <= 6) return;
+  // smooth the colour and the sureness along the path
+  const acc = pp.map((p, i) => { let s = 0, n = 0; for (let j = Math.max(0, i - 2); j <= Math.min(pp.length - 1, i + 2); j++) { s += pp[j][4]; n++; } return s / n; });
+  const A = [], B = [], C = [];
+  for (let i = 0; i < pp.length; i++) {
+    const p = pp[i], a = toScreen([p[0], p[1] - HALF_W, p[2] + CAM_H]), b = toScreen([p[0], p[1] + HALF_W, p[2] + CAM_H]);
+    if (!a || !b) continue;
+    A.push(a); B.push(b); C.push([accelColor(acc[i]), sure(p[5])]);
   }
+  if (A.length < 2) return;
+  // one gradient from the nearest point to the farthest, with a colour stop at every plan point
+  const y0 = (A[0][1] + B[0][1]) / 2, y1 = (A[A.length - 1][1] + B[B.length - 1][1]) / 2;
+  if (Math.abs(y0 - y1) < 2) return;
+  const gFill = ctx.createLinearGradient(0, y0, 0, y1), gLine = ctx.createLinearGradient(0, y0, 0, y1);
+  let last = -1;
+  for (let i = 0; i < A.length; i++) {
+    const t = Math.max(0, Math.min(1, ((A[i][1] + B[i][1]) / 2 - y0) / (y1 - y0)));
+    if (t <= last) continue; last = t;
+    const [c, s] = C[i];
+    gFill.addColorStop(t, `rgba(${c},${(0.5 * s).toFixed(3)})`);
+    gLine.addColorStop(t, `rgba(${c},${s.toFixed(3)})`);
+  }
+  ctx.beginPath(); ctx.moveTo(A[0][0], A[0][1]);
+  for (let i = 1; i < A.length; i++) ctx.lineTo(A[i][0], A[i][1]);
+  for (let i = B.length - 1; i >= 0; i--) ctx.lineTo(B[i][0], B[i][1]);
+  ctx.closePath(); ctx.fillStyle = gFill; ctx.fill();
+  ctx.strokeStyle = gLine; ctx.lineWidth = 5 * d;
+  for (const E of [A, B]) { ctx.beginPath(); ctx.moveTo(E[0][0], E[0][1]); for (let i = 1; i < E.length; i++) ctx.lineTo(E[i][0], E[i][1]); ctx.stroke(); }
 }
 function frame() { draw(); requestAnimationFrame(frame); }
 
@@ -348,11 +405,13 @@ async function loop() {
     const out = await runModel(dup);
     const ms = performance.now() - t0; msAvg = msAvg ? msAvg * 0.9 + ms * 0.1 : ms;
     hz = hz ? hz * 0.9 + 0.1 * (1 / Math.max(dt, 0.001)) : 1 / Math.max(dt, 0.05);
-    res = parse(out); resT = performance.now();
+    newResult(parse(out));
     calibrate(res); alerts(res); hud();
   }
-  // openpilot is built for 20 runs a second: never run faster than that
-  const wait = Math.max(0, 50 - (performance.now() - lastRun));
+  // 10 runs a second is as accurate as openpilot's 20 on your clips (the memory trick fills the gaps),
+  // and half the GPU work keeps the phone cooler. Pause completely while the app is in the background.
+  if (document.hidden) { lastRun = 0; document.addEventListener('visibilitychange', () => setTimeout(loop, 0), {once: true}); return; }
+  const wait = Math.max(0, 100 - (performance.now() - lastRun));
   setTimeout(loop, wait);
 }
 function startLoop() { unlockAudio(); $('snd').style.display = 'block'; $('start').style.display = 'none'; $('recal').style.display = 'block'; running = true; lastRun = 0; loop(); requestAnimationFrame(frame); }
@@ -374,7 +433,7 @@ $('file').onchange = async e => {
   src = vid; startLoop();
 };
 $('recal').onclick = () => { cal = {pitch: 0.07, yaw: 0, n: 0}; saveCal(); resetState(); };
-addEventListener('resize', fitCanvas);
+addEventListener('resize', () => { fitCanvas(); lastDrawn = 0; });
 
 (async () => {
   try {
@@ -388,10 +447,10 @@ try { if (!DBG) navigator.serviceWorker?.register('sw.js'); } catch (e) {}
 // ---------- test hook ----------
 if (DBG) window.dbg = {
   async load(url) { const im = new Image(); im.src = url; await im.decode(); return im; },
-  async step(url, dup) {
+  async step(url, dup, glide) {
     $('start').style.display = 'none';
     const im = await this.load(url); src = im; SW = im.naturalWidth; SH = im.naturalHeight; G = geom(SW, SH);
-    warp(im, SW, SH, G); const out = await runModel(dup || 1); res = parse(out); calibrate(res); alerts(res); hud(); $('snd').style.display = 'block'; draw();
+    warp(im, SW, SH, G); const out = await runModel(dup || 1); if (!glide) steady = null; newResult(parse(out)); if (glide) glideT -= glideMs / 2; else { shown = null; from = null; } calibrate(res); alerts(res); hud(); $('snd').style.display = 'block'; draw();
     return {plan: res.plan.map(p => p.slice(0, 3)), leadP: res.leadP, lead: res.lead, pose: res.pose, lanesP: res.lanes.map(l => l.p), cal: {...cal}};
   },
   setCal(c) { Object.assign(cal, c); }, reset() { resetState(); },
