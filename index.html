@@ -481,7 +481,7 @@ if (DBG) window.dbg = {
     $('start').style.display = 'none';
     const im = await this.load(url); src = im; SW = im.naturalWidth; SH = im.naturalHeight; G = geom(SW, SH);
     warp(im, SW, SH, G); const out = await runModel(dup || 1); if (!glide) steady = null; newResult(parse(out)); if (glide) glideT -= glideMs / 2; else { shown = null; from = null; } calibrate(res); alerts(res); hud(); $('snd').style.display = 'block'; draw();
-    return {plan: res.plan.map(p => p.slice(0, 3)), leadP: res.leadP, lead: res.lead, pose: res.pose, lanesP: res.lanes.map(l => l.p), cal: {...cal}};
+    return {plan: res.plan.map(p => p.slice(0, 3)), leadP: res.leadP, lead: res.lead, pose: res.pose, lanesP: res.lanes.map(l => l.p), lanes: res.lanes.map(l => l.pts.filter((_, i) => i % 4 === 0).map(p => [p[1], p[2]])), edges: res.edges.map(e => e.pts.filter((_, i) => i % 4 === 0).map(p => p[1])), cal: {...cal}};
   },
   setCal(c) { Object.assign(cal, c); }, reset() { resetState(); },
   img() { return Array.from(imgBuf.slice(0, 64)); }, get backend() { return backend; },
